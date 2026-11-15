@@ -1,0 +1,9 @@
+name: "systemd"
+vendor: "systemd"
+prog_name_pats:
+  - "systemd"
+exe_substrings:
+  - "/systemd"
+  - "/lib/systemd"
+pkg_prefixes:
+  - "systemd"

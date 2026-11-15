@@ -1,0 +1,8 @@
+name: "huginn"
+vendor: "huginn"
+prog_name_pats:
+  - "huginn"
+exe_substrings:
+  - "/huginn"
+pkg_prefixes:
+  - "huginn"

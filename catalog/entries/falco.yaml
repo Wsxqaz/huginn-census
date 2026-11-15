@@ -1,0 +1,9 @@
+name: "Falco"
+vendor: "Falco/CNCF"
+prog_name_pats:
+  - "falco"
+exe_substrings:
+  - "/falco"
+  - "/usr/bin/falco"
+pkg_prefixes:
+  - "falco"

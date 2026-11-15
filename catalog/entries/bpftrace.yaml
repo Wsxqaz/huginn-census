@@ -1,0 +1,8 @@
+name: "bpftrace"
+vendor: "bpftrace"
+prog_name_pats:
+  - "bpftrace"
+exe_substrings:
+  - "/bpftrace"
+pkg_prefixes:
+  - "bpftrace"

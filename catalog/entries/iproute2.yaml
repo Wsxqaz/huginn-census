@@ -1,0 +1,9 @@
+name: "tc (iproute2)"
+vendor: "iproute2"
+# No prog_name_pats: tc-loaded BPF progs use user-defined names.
+exe_substrings:
+  - "/tc"
+  - "/ip"
+pkg_prefixes:
+  - "iproute"
+  - "iproute2"

@@ -1,0 +1,9 @@
+name: "cilium"
+vendor: "Cilium"
+prog_name_pats:
+  - "cilium"
+  - "cil_"
+exe_substrings:
+  - "/cilium"
+pkg_prefixes:
+  - "cilium"

@@ -1,0 +1,8 @@
+name: "Tracee"
+vendor: "Aqua Security"
+prog_name_pats:
+  - "tracee"
+exe_substrings:
+  - "/tracee"
+pkg_prefixes:
+  - "tracee"
