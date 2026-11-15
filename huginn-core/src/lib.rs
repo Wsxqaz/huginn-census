@@ -4,10 +4,12 @@
 pub mod attribution;
 pub mod catalog;
 pub mod collector;
+pub mod diff;
 pub mod host;
 pub mod inconsistency;
 pub mod model;
 pub mod report;
+pub mod sarif;
 pub mod scan;
 
 pub use collector::{CollectError, Collector, Observed};
