@@ -8,6 +8,7 @@ pub mod fanotify;
 pub mod livepatch;
 pub mod modules;
 pub mod nfnetlink;
+pub mod tracefs;
 
 /// Every collector, in the order they run.
 pub fn all() -> Vec<Box<dyn Collector>> {
@@ -18,5 +19,8 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(bpf::link_idr::BpfLinkIdr),
         Box::new(fanotify::ProcFanotify),
         Box::new(nfnetlink::NfnetlinkHooks),
+        Box::new(tracefs::EnabledFunctions),
+        Box::new(tracefs::DynamicEvents),
+        Box::new(tracefs::KprobesList),
     ]
 }
