@@ -52,7 +52,7 @@ fn scan_sarif_as_root_is_valid_sarif() {
 #[test]
 fn diff_two_identical_files_is_clean() {
     let report = minimal_report_json();
-    let f = write_tmp("baseline.json", &report);
+    let f = write_tmp("baseline.json", report);
     let out = huginn()
         .args([
             "diff",

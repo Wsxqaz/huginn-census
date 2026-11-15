@@ -160,6 +160,9 @@ impl Collector for BpfProgIdr {
     fn collect(&self) -> Result<Vec<Observed>, CollectError> {
         let mut out = Vec::new();
         let mut id = 0u32;
+        // run_cnt/run_time_ns only advance while stats are on, so zeros mean nothing otherwise.
+        let stats_enabled = std::fs::read_to_string("/proc/sys/kernel/bpf_stats_enabled")
+            .is_ok_and(|s| s.trim() == "1");
 
         loop {
             id = match prog_get_next_id(id) {
@@ -225,6 +228,7 @@ impl Collector for BpfProgIdr {
                     "prog_type_name": type_name,
                     "run_time_ns":    info.run_time_ns,
                     "run_cnt":        info.run_cnt,
+                    "stats_enabled":  stats_enabled,
                     "recursion_misses": info.recursion_misses,
                     "verified_insns": info.verified_insns,
                     "btf_id":    info.btf_id,

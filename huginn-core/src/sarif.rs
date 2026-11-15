@@ -115,65 +115,25 @@ fn build_message(hook: &Hook) -> String {
     )
 }
 
-/// Convert Unix seconds to an RFC 3339 / ISO 8601 UTC timestamp (seconds precision).
+/// Convert Unix seconds to an RFC 3339 UTC timestamp (seconds precision).
 fn unix_to_rfc3339(secs: u64) -> String {
-    // Minimal implementation: derive date/time from epoch without external crates.
-    // Accurate for the range 2000–2099 which covers huginn's expected lifespan.
-    let s = secs;
-    let sec = s % 60;
-    let min = (s / 60) % 60;
-    let hour = (s / 3600) % 24;
-    let days = s / 86400; // days since 1970-01-01
-
-    // Gregorian calendar math
-    let (year, month, day) = days_to_ymd(days);
+    let (sec, min, hour) = (secs % 60, (secs / 60) % 60, (secs / 3600) % 24);
+    let (year, month, day) = civil_from_days((secs / 86400) as i64);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-fn days_to_ymd(mut days: u64) -> (u64, u64, u64) {
-    // 400-year cycle = 146097 days
-    let (cycle400, rem) = (days / 146097, days % 146097);
-    days = rem;
-    let (cycle100, mut rem) = (days / 36524, days % 36524);
-    // Last century in a 400-year block has one extra leap day
-    let (cycle4, rem4) = (rem / 1461, rem % 1461);
-    let (cycle1, rem1) = (rem4 / 365, rem4 % 365);
-    let year = 400 * cycle400 + 100 * cycle100 + 4 * cycle4 + cycle1 + 1970;
-    // Adjust for 400-year / 100-year boundary
-    let leap = cycle1 < 4;
-    let yday = if !leap && rem1 == 0 {
-        rem = 365;
-        rem
-    } else {
-        rem1
-    };
-
-    // Month lengths for the year
-    let is_leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let months: [u64; 12] = [
-        31,
-        if is_leap_year { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut remaining = yday;
-    let mut month = 1u64;
-    for mlen in &months {
-        if remaining < *mlen {
-            break;
-        }
-        remaining -= mlen;
-        month += 1;
-    }
-    (year, month, remaining + 1)
+/// Days since 1970-01-01 to (year, month, day); Howard Hinnant's `civil_from_days`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 #[cfg(test)]
@@ -236,5 +196,14 @@ mod tests {
         // 2023-11-14T22:13:20Z = 1700000000
         let ts = unix_to_rfc3339(1700000000);
         assert_eq!(ts, "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn timestamp_edges() {
+        assert_eq!(unix_to_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(unix_to_rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(unix_to_rfc3339(4_107_542_399), "2100-02-28T23:59:59Z");
+        assert_eq!(unix_to_rfc3339(4_107_542_400), "2100-03-01T00:00:00Z");
+        assert_eq!(unix_to_rfc3339(1_798_761_599), "2026-12-31T23:59:59Z");
     }
 }

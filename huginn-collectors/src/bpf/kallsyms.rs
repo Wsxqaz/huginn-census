@@ -48,7 +48,8 @@ impl Collector for BpfKallsyms {
 
 /// Parse `/proc/kallsyms` and return one `Observed` per BPF prog symbol.
 ///
-/// Symbol format: `addr  type  bpf_prog_<16hexchars>_<func_name>  [module]`
+/// Symbol format: `addr  type  bpf_prog_<16hexchars>[_<func_name>]  [bpf]`.
+/// Programs loaded without a name get the bare `bpf_prog_<tag>` form.
 pub(crate) fn parse_kallsyms(text: &str) -> Vec<Observed> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -58,20 +59,21 @@ pub(crate) fn parse_kallsyms(text: &str) -> Vec<Observed> {
         let _typ = fields.next();
         let Some(sym) = fields.next() else { continue };
 
-        // BPF prog symbols start with "bpf_prog_" followed by exactly 16 hex chars + "_"
         let Some(rest) = sym.strip_prefix("bpf_prog_") else {
             continue;
         };
-        // Need at least 16 hex chars + '_' + 1 char = 18 chars
-        if rest.len() < 18 {
+        let Some(tag_hex) = rest.get(..16) else {
             continue;
-        }
-        let (tag_hex, after) = rest.split_at(16);
+        };
         if !tag_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let Some(prog_name) = after.strip_prefix('_') else {
-            continue;
+        let prog_name = match &rest[16..] {
+            "" => "",
+            after => match after.strip_prefix('_') {
+                Some(name) => name,
+                None => continue,
+            },
         };
 
         out.push(Observed {
@@ -125,6 +127,17 @@ ffffffffc0d00000 t bpf_prog_notallhex_123456789_prog
         // "bpf_prog_tooshort" has no valid 16-hex + '_' suffix
         let obs = parse_kallsyms("ffffffffc0 t bpf_prog_tooshort\n");
         assert!(obs.is_empty());
+    }
+
+    #[test]
+    fn unnamed_prog_parsed() {
+        let obs = parse_kallsyms("ffffffffc0 t bpf_prog_0123456789abcdef\t[bpf]\n");
+        assert_eq!(obs.len(), 1);
+        assert_eq!(
+            obs[0].kernel_ref,
+            KernelRef::BpfProgTag("0123456789abcdef".into())
+        );
+        assert_eq!(obs[0].raw["prog_name"], "");
     }
 
     #[test]

@@ -72,18 +72,17 @@ fn sha256_file(path: &str) -> Option<String> {
 /// Return the RPM package that owns `path`, or None.
 /// Falls back to dpkg-query on non-RPM systems.
 pub fn pkg_for_exe(path: &str) -> Option<String> {
-    // Try rpm first (Fedora/RHEL/SUSE/etc.)
-    let out = Command::new("rpm")
+    // A missing rpm binary must fall through to dpkg, not end the lookup.
+    if let Ok(out) = Command::new("rpm")
         .args(["-qf", "--queryformat", "%{NAME}", path])
         .output()
-        .ok()?;
-    if out.status.success() {
+        && out.status.success()
+    {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !s.is_empty() && !s.contains("not owned") {
             return Some(s);
         }
     }
-    // Try dpkg-query (Debian/Ubuntu)
     let out = Command::new("dpkg-query")
         .args(["-S", path])
         .output()

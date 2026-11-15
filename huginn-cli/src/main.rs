@@ -156,13 +156,12 @@ fn run_diff(
         None => {
             let euid = host::effective_uid().context("reading effective uid")?;
             if euid != 0 {
-                huginn_core::scan(&huginn_collectors::all(), host::host_info())
-            } else {
                 eprintln!(
                     "huginn: live diff needs root (running as uid {euid}); pass a current report file or run as root"
                 );
                 return Ok(ExitCode::from(EXIT_BAD_INPUT));
             }
+            huginn_core::scan(&huginn_collectors::all(), host::host_info())
         }
     };
 

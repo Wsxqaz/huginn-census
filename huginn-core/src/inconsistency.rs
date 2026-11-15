@@ -25,7 +25,9 @@
 //! # NotFiring / heartbeat
 //! A BPF prog with `run_cnt == 0` and `run_time_ns == 0` has never been
 //! triggered since it was loaded.  This may indicate a misconfigured hook or
-//! a dormant backdoor.  → `Flag::NotFiring`.
+//! a dormant backdoor.  → `Flag::NotFiring`.  The counters only advance while
+//! `kernel.bpf_stats_enabled=1`, so the flag is set only when group A saw
+//! stats on (`stats_enabled` in its raw data).
 //!
 //! # Group E trampoline join (TODO M4)
 //! `enabled_functions` tramp lines of the form `->bpf_trampoline_*` connect
@@ -90,6 +92,9 @@ fn check_not_firing(hook: &mut Hook) {
     let Some(obs) = hook.observations.iter().find(|o| o.group == SourceGroup::A) else {
         return;
     };
+    if obs.raw.get("stats_enabled").and_then(|v| v.as_bool()) != Some(true) {
+        return;
+    }
     // Both counters must be explicitly zero (not just absent).
     let run_cnt_zero = obs.raw.get("run_cnt").and_then(|v| v.as_u64()) == Some(0);
     let run_time_zero = obs.raw.get("run_time_ns").and_then(|v| v.as_u64()) == Some(0);
@@ -186,15 +191,30 @@ mod tests {
 
     #[test]
     fn not_firing_flag_set_when_run_cnt_zero() {
-        let mut h = hook_with_groups(&[(SourceGroup::A, json!({"run_cnt": 0, "run_time_ns": 0}))]);
+        let mut h = hook_with_groups(&[(
+            SourceGroup::A,
+            json!({"run_cnt": 0, "run_time_ns": 0, "stats_enabled": true}),
+        )]);
         check_hook(&mut h, &meta(&[SourceGroup::A], &[SourceGroup::A]));
         assert!(h.flags.contains(&Flag::NotFiring));
     }
 
     #[test]
+    fn not_firing_not_set_when_stats_disabled() {
+        let mut h = hook_with_groups(&[(
+            SourceGroup::A,
+            json!({"run_cnt": 0, "run_time_ns": 0, "stats_enabled": false}),
+        )]);
+        check_hook(&mut h, &meta(&[SourceGroup::A], &[SourceGroup::A]));
+        assert!(!h.flags.contains(&Flag::NotFiring));
+    }
+
+    #[test]
     fn not_firing_not_set_when_run_cnt_nonzero() {
-        let mut h =
-            hook_with_groups(&[(SourceGroup::A, json!({"run_cnt": 1, "run_time_ns": 1000}))]);
+        let mut h = hook_with_groups(&[(
+            SourceGroup::A,
+            json!({"run_cnt": 1, "run_time_ns": 1000, "stats_enabled": true}),
+        )]);
         check_hook(&mut h, &meta(&[SourceGroup::A], &[SourceGroup::A]));
         assert!(!h.flags.contains(&Flag::NotFiring));
     }

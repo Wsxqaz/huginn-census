@@ -12,8 +12,6 @@ Source0:        %{name}-%{version}.tar.gz
 BuildRequires:  cargo >= 1.85
 BuildRequires:  rust  >= 1.85
 
-# No runtime Rust deps — static binary.
-Requires:       (rpm-libs or dpkg)
 
 %description
 huginn enumerates every mechanism that can observe or alter execution in the
