@@ -1,0 +1,178 @@
+# huginn
+
+A census of everything that can observe or change execution in a running Linux
+kernel: BPF programs and links, kernel modules, livepatches, ftrace trampolines,
+kprobes and uprobes, netfilter hooks, and fanotify listeners.
+
+For each hook huginn answers three questions:
+
+1. **What is hooked?** Every hook it can find, with where it attaches.
+2. **Who owns it?** The holding process, its executable and sha256, the package
+   that installed it, and the vendor if it is a known product.
+3. **Do independent views agree?** Each BPF program is looked for through
+   kernel structures that fail independently. A program that one view shows and
+   another hides is flagged `Inconsistent`, the signal that something is hiding.
+
+huginn is a single static binary. It runs once as root, prints a report, and
+exits. There is no agent, server, or kernel component, and it never changes
+kernel state.
+
+> **Status:** pre-release (0.0.1). The name is a working title. Interfaces and
+> the JSON schema may still change.
+
+## Quick start
+
+```bash
+cargo build --release
+sudo ./target/release/huginn scan
+```
+
+Example (trimmed) from a Fedora 44 VM running bpftrace:
+
+```text
+host hgn  kernel 6.19.10-300.fc44.x86_64  lockdown none
+46 hooks
+  h0     BpfProg BpfProgTag("101587efea831d9c") Known systemd
+  h3     BpfProg BpfProgTag("59f4a931744dcdc6") Known bpftrace
+  h9     BpfProg BpfProgTag("dd641df261d8bee2") Unexplained - [Orphan]
+  h11    BpfLink BpfLinkId(4) Unexplained - [Orphan]
+  h31    KernelModule Module("nfnetlink") Explained kernel-modules-core
+  h45    Ftrace Function("do_unlinkat") Unexplained -
+1 checks skipped:
+  nfnetlink_hooks: nfnetlink_hook module not loaded and huginn does not load modules (...)
+```
+
+Checks that could not run are always listed, so a missing check is never
+mistaken for a clean result.
+
+## Usage
+
+```text
+huginn scan [--json | --sarif]          inventory this host (needs root)
+huginn diff BASELINE [CURRENT] [--json] compare against a saved report
+huginn explain ID [REPORT]              all observations for one hook
+```
+
+- **`scan`** prints a summary by default. `--json` gives the full report
+  (schema version 1), and `--sarif` gives SARIF 2.1.0 for code-scanning tools.
+- **`diff`** compares a saved baseline to a second report, or to a live scan
+  when `CURRENT` is omitted. Hooks are matched on their kernel identity, not
+  the positional `h<N>` id. Exit status: 0 = no differences, 1 = differences,
+  2 = error.
+- **`explain`** shows one hook's owner, flags, and every source's raw
+  observation. It reads the report from a file or from stdin.
+
+```bash
+sudo huginn scan --json > baseline.json
+# later
+sudo huginn diff baseline.json
+huginn explain h7 baseline.json
+```
+
+`huginn scan` refuses to run without root (exit 2). Without root, BPF
+symbols and tracefs are hidden, and a partial scan would look cleaner than the
+host really is. See also `man ./dist/huginn.8`.
+
+## What it reads
+
+| Hook class | Collector | Kernel interface | Group |
+|---|---|---|---|
+| BPF programs | `bpf_prog_idr` | `BPF_PROG_GET_NEXT_ID` / `OBJ_GET_INFO_BY_FD` | A |
+| BPF links | `bpf_link_idr` | `BPF_LINK_GET_NEXT_ID` | A |
+| BPF programs | `bpf_kallsyms` | `bpf_prog_<tag>` symbols in `/proc/kallsyms` | B |
+| BPF programs | `proc_bpf_fdinfo` | `anon_inode:bpf-prog` fds in `/proc/*/fdinfo` | C |
+| ftrace / fentry trampolines | `tracefs_enabled_functions` | tracefs `enabled_functions` | E |
+| kprobes, uprobes, fprobes | `tracefs_dynamic_events` | tracefs `dynamic_events` | – |
+| kprobes (incl. BPF perf kprobes) | `tracefs_kprobes_list` | `/sys/kernel/debug/kprobes/list` | – |
+| kernel modules | `proc_modules` | `/proc/modules` (taint letters) | – |
+| livepatches | `sys_livepatch` | `/sys/kernel/livepatch` | – |
+| netfilter hooks | `nfnetlink_hooks` | `NFNL_SUBSYS_HOOK` dump, per family/hook | – |
+| fanotify listeners | `proc_fanotify` | fanotify fds in `/proc/*/fdinfo` | – |
+
+**Source groups.** Collectors that read the same kernel structure share a
+single point of failure, so they count as one view. A BPF program seen in
+kallsyms (B) or in a process's fd table (C) but missing from the kernel's
+program list (A) is `Inconsistent`. A program missing from kallsyms alone is
+not, because that has benign causes such as the JIT being off.
+
+**Read-only.** huginn does not load BPF programs, add probes, write to kernel
+interfaces, or load modules. Querying netfilter hooks would make the kernel
+auto-load `nfnetlink_hook.ko`, so that check only runs when the module is
+already loaded or built in. Otherwise it is reported as skipped. Run
+`modprobe nfnetlink_hook` yourself to include netfilter hooks.
+
+## Verdicts and flags
+
+| Verdict | Meaning |
+|---|---|
+| `Known` | Matches a catalog entry (`catalog/entries/*.yaml`) by program name, executable, or package. |
+| `Explained` | Owned by an installed rpm/dpkg package, but not in the catalog. |
+| `Unexplained` | No owner, or an owner that no package installed. |
+| `Inconsistent` | Seen by some independent views and hidden from others. Investigate first. |
+
+Flags add detail:
+- `Orphan`: no process holds the program open.
+- `DeletedExe` / `MemfdExe`: the owner runs from a deleted file or from memory.
+- `NotFiring`: the program never ran. Only reported while
+  `kernel.bpf_stats_enabled=1`, because the run counters don't advance
+  otherwise.
+- `OutOfTree` / `UnsignedModule`: from the kernel module taint letters.
+
+## Building
+
+Requires Rust 1.85+. To build a fully static binary that runs on any x86-64
+distro:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
+`dist/` has an RPM spec, the man page, and [build notes](dist/BUILDING.md).
+
+## Testing
+
+```bash
+cargo test            # unit and CLI tests, no root needed
+tests/vm/run.py       # end-to-end tests in disposable VMs
+```
+
+The VM suite boots clean Debian 12 (kernel 6.1) and Fedora 44 (6.19) cloud
+images under qemu/KVM without root. In each one it creates known hooks (pinned
+and process-held BPF programs, an fentry program, a kprobe, nft chains), scans,
+and checks the report. It also fails any scan that makes the kernel load a
+module. See [tests/vm/README.md](tests/vm/README.md).
+
+## Layout
+
+```text
+huginn-core/        data model, scan engine, attribution, catalog, cross-source checks,
+                    diff, SARIF
+huginn-collectors/  one module per kernel interface
+huginn-cli/         the `huginn` binary
+catalog/            known products (YAML mirror of the built-in catalog)
+dist/               man page, RPM spec, build notes
+tests/vm/           VM end-to-end suite
+PLAN.md             design notes and milestones
+```
+
+## Known gaps
+
+- **BPF links are not attributed.** Only program fds are scanned, so links held
+  by a running tool (bpftrace's, for example) show as `Orphan`/`Unexplained`.
+- **ftrace trampolines are not attributed.** A trampoline in `enabled_functions`
+  is not yet joined back to the BPF program or link that installed it.
+- **No load-time event view.** Source group D (BPF LSM ledger,
+  `PERF_RECORD_BPF_EVENT`) is not collected.
+- **No liveness heartbeat.** `NotFiring` relies on the kernel's run counters,
+  which are off by default.
+- **Platform coverage.** Tested on x86-64 Debian 12 and Fedora 44 only.
+  Kernels built without `CONFIG_NETFILTER_NETLINK_HOOK`, such as Debian's cloud
+  kernel, cannot report netfilter hooks.
+- **Catalog is small.** It covers Falco, Tetragon, Tracee, bpftrace, systemd,
+  Cilium, Katran, iproute2, and huginn itself.
+
+## License
+
+`Cargo.toml` declares Apache-2.0. The repository does not yet include a
+`LICENSE` file.
