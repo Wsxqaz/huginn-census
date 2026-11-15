@@ -5,6 +5,7 @@ pub mod attribution;
 pub mod catalog;
 pub mod collector;
 pub mod host;
+pub mod inconsistency;
 pub mod model;
 pub mod report;
 pub mod scan;

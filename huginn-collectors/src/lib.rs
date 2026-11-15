@@ -17,6 +17,7 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(modules::ProcModules),
         Box::new(livepatch::SysLivepatch),
         Box::new(bpf::prog_idr::BpfProgIdr),
+        Box::new(bpf::kallsyms::BpfKallsyms),
         Box::new(bpf::link_idr::BpfLinkIdr),
         Box::new(proc_bpf_fdinfo::ProcBpfFdinfo),
         Box::new(fanotify::ProcFanotify),

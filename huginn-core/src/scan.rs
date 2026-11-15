@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::attribution;
 use crate::catalog;
 use crate::collector::{CollectError, Collector};
-use crate::model::{Hook, HookClass, KernelRef, Observation, Verdict};
+use crate::inconsistency::{self, ScanMeta};
+use crate::model::{Hook, HookClass, KernelRef, Observation, SourceGroup, Verdict};
 use crate::report::{HostInfo, Report, SCHEMA_VERSION, SkippedCheck};
 
 /// Run every collector, merge observations into hooks, attribute ownership,
@@ -17,6 +18,8 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
 
     let mut hooks: BTreeMap<(HookClass, KernelRef), Hook> = BTreeMap::new();
     let mut skipped = Vec::new();
+    let mut ran_groups: HashSet<SourceGroup> = HashSet::new();
+    let mut groups_with_obs: HashSet<SourceGroup> = HashSet::new();
 
     for collector in collectors {
         let observed = match collector.collect() {
@@ -33,6 +36,11 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
                 continue;
             }
         };
+
+        ran_groups.insert(collector.group());
+        if !observed.is_empty() {
+            groups_with_obs.insert(collector.group());
+        }
 
         for o in observed {
             let hook = hooks
@@ -60,9 +68,15 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     }
 
     // ── attribution and verdict pass ────────────────────────────────────
+    let meta = ScanMeta {
+        ran_groups,
+        groups_with_obs,
+    };
     for hook in hooks.values_mut() {
         attribution::attribute_hook(hook);
         catalog::apply_catalog(hook);
+        // Inconsistency check runs last: it may override verdict to Inconsistent.
+        inconsistency::check_hook(hook, &meta);
     }
 
     // Ids are positional within one report; `diff` will match on kernel_ref instead.
