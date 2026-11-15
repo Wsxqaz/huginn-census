@@ -72,7 +72,8 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("huginn: {e:#}");
-            ExitCode::FAILURE
+            // 1 is reserved for "diff found differences", so errors use 2.
+            ExitCode::from(EXIT_BAD_INPUT)
         }
     }
 }
@@ -137,7 +138,9 @@ fn print_summary(report: &Report) {
         println!("{} checks skipped:", report.skipped.len());
         for s in &report.skipped {
             let part = if s.partial { " (partial)" } else { "" };
-            println!("  {}{part}: {}", s.collector, s.reason);
+            let prefix = format!("{}: ", s.collector);
+            let reason = s.reason.strip_prefix(&prefix).unwrap_or(&s.reason);
+            println!("  {}{part}: {reason}", s.collector);
         }
     }
 }

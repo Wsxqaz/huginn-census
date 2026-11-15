@@ -109,6 +109,23 @@ fn diff_json_output_is_parseable() {
     assert!(v["changed"].is_array());
 }
 
+#[test]
+fn diff_missing_baseline_exits_2_not_1() {
+    let out = huginn()
+        .args([
+            "diff",
+            "/nonexistent/baseline.json",
+            "/nonexistent/current.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "1 would read as 'differences found'"
+    );
+}
+
 // ── explain ───────────────────────────────────────────────────────────────────
 
 #[test]
@@ -135,7 +152,7 @@ fn explain_unknown_id_errors() {
         .args(["explain", "h999", f.path().to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("h999"));
 }
