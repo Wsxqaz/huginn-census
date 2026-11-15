@@ -1,0 +1,31 @@
+{
+  "only_distros": ["fedora44"],
+  "hooks": [
+    {
+      "desc": "host chain is one hook, seen only in the host namespace",
+      "match": {"class": "netfilter", "ref_kind": "nft_chain", "ref_value": {"netns": null, "family": "inet", "table": "hgn", "chain": "input"}},
+      "expect": {
+        "observations_include": [{"family": "ipv4", "hook_name": "local_in", "priority": 0}],
+        "observations_exclude": [{"host_netns": false}]
+      }
+    },
+    {
+      "desc": "same-named chain in the ip-netns namespace is a separate hook",
+      "match": {"class": "netfilter", "ref_kind": "nft_chain", "raw": {"chain_table": "hgn", "host_netns": false}},
+      "expect": {
+        "observations_include": [{"family": "ipv4", "hook_name": "local_in", "priority": 5}],
+        "observations_exclude": [{"host_netns": true}]
+      }
+    },
+    {
+      "desc": "chain in an anonymous, process-only namespace is found",
+      "match": {"class": "netfilter", "ref_kind": "nft_chain", "raw": {"chain_table": "anon", "chain_name": "output"}},
+      "expect": {"observations_include": [{"family": "ipv4", "hook_name": "local_out", "host_netns": false}]}
+    },
+    {
+      "desc": "a native hook registered per namespace merges into one hook across namespaces",
+      "match": {"class": "netfilter", "ref_kind": "function", "ref_value": "selinux_ip_forward"},
+      "expect": {"observations_include": [{"host_netns": true}, {"host_netns": false}]}
+    }
+  ]
+}

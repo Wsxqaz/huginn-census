@@ -313,6 +313,9 @@ def hook_problems(hook: dict, expect: dict) -> list[str]:
     for want in expect.get("observations_include", []):
         if not any(all(o["raw"].get(k) == v for k, v in want.items()) for o in hook["observations"]):
             probs.append(f"no observation with {want}")
+    for unwanted in expect.get("observations_exclude", []):
+        if any(all(o["raw"].get(k) == v for k, v in unwanted.items()) for o in hook["observations"]):
+            probs.append(f"has an observation with {unwanted}")
     for s in expect.get("sources_include", []):
         if s not in sources:
             probs.append(f"not seen by {s} (sources: {sorted(sources)})")

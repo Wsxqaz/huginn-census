@@ -57,8 +57,12 @@ pub enum KernelRef {
     /// enabled_functions does not print addresses, so the symbol is the key.
     Function(String),
     /// An nftables base chain, named as nft names it (`inet hgn input`). Every chain
-    /// runs through the same `nft_do_chain_*` function, so the function cannot be the key.
+    /// runs through the same `nft_do_chain_*` function, so the function cannot be the key,
+    /// and a container's chain must not merge with the host's chain of the same name.
     NftChain {
+        /// Inode of the chain's network namespace; `None` for the host (initial)
+        /// namespace, whose inode is only a fixed value on newer kernels.
+        netns: Option<u64>,
         family: String,
         table: String,
         chain: String,

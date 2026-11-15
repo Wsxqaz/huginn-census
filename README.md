@@ -86,7 +86,7 @@ host really is. See also `man ./dist/huginn.8`.
 | kprobes (incl. BPF perf kprobes) | `tracefs_kprobes_list` | `/sys/kernel/debug/kprobes/list` | – |
 | kernel modules | `proc_modules` | `/proc/modules` (taint letters) | – |
 | livepatches | `sys_livepatch` | `/sys/kernel/livepatch` | – |
-| netfilter hooks | `nfnetlink_hooks` | `NFNL_SUBSYS_HOOK` dump, per family/hook | – |
+| netfilter hooks | `nfnetlink_hooks` | `NFNL_SUBSYS_HOOK` dump, per family/hook, in every network namespace | – |
 | fanotify listeners | `proc_fanotify` | fanotify fds in `/proc/*/fdinfo` | – |
 
 **Source groups.** Collectors that read the same kernel structure share a
@@ -94,6 +94,17 @@ single point of failure, so they count as one view. A BPF program seen in
 kallsyms (B) or in a process's fd table (C) but missing from the kernel's
 program list (A) is `Inconsistent`. A program missing from kallsyms alone is
 not, because that has benign causes such as the JIT being off.
+
+**Containers.** Netfilter hooks are read in every network namespace huginn can
+reach: through a process, an open namespace fd, or a bind mount under
+`/run/netns`. An nft chain is keyed by namespace, family, table and chain, so a
+container's `inet filter input` never merges with the host's. Built-in hooks
+such as SELinux's are one hook, with an observation per namespace.
+
+**Groups column.** The groups (A, B, C, E) exist only for BPF, the one hook
+type huginn can currently see through independent kernel structures. A dash
+means the collector has no second view to be checked against yet, so
+`Inconsistent` can't apply to those hooks.
 
 **Read-only.** huginn does not load BPF programs, add probes, write to kernel
 interfaces, or load modules. Querying netfilter hooks would make the kernel
