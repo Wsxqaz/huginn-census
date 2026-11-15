@@ -53,7 +53,10 @@ pub enum KernelRef {
     BpfProgTag(String),
     BpfLinkId(u32),
     Module(String),
-    FtraceIp(u64),
+    /// A patched or probed kernel function, as `symbol` or `symbol [module]`.
+    /// enabled_functions does not print addresses, so the symbol is the key.
+    Function(String),
+    /// Anything without a better identity, e.g. a tracefs event `group/event`.
     Other(String),
 }
 

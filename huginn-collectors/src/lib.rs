@@ -3,7 +3,15 @@
 
 use huginn_core::Collector;
 
+pub mod bpf;
+pub mod livepatch;
+pub mod modules;
+
 /// Every collector, in the order they run.
 pub fn all() -> Vec<Box<dyn Collector>> {
-    Vec::new()
+    vec![
+        Box::new(modules::ProcModules),
+        Box::new(livepatch::SysLivepatch),
+        Box::new(bpf::prog_idr::BpfProgIdr),
+    ]
 }
