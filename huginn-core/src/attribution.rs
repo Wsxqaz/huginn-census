@@ -151,6 +151,9 @@ pub fn build_owner(pids: &[u32]) -> Owner {
 /// Attribute ownership and assign preliminary verdict and flags for one hook.
 /// Called from `scan::scan` after the merge pass.
 pub fn attribute_hook(hook: &mut Hook) {
+    if hook.class == HookClass::Ftrace && attribute_ftrace_callbacks(hook) {
+        return;
+    }
     match hook.class {
         HookClass::BpfProg | HookClass::BpfLink => attribute_bpf(hook),
         HookClass::KernelModule => attribute_module(hook),
@@ -226,6 +229,45 @@ fn attribute_module(hook: &mut Hook) {
     };
     hook.verdict = pkg_verdict(&owner);
     hook.owner = Some(owner);
+}
+
+/// An ftrace hook whose callback lives in a loadable module belongs to that
+/// module. Callbacks in the core kernel (kprobe, BPF, livepatch dispatchers) and
+/// in generated code say nothing about the owner, so they are left alone.
+/// Returns false if no callback is in a module.
+fn attribute_ftrace_callbacks(hook: &mut Hook) -> bool {
+    const GENERATED: &[&str] = &["bpf", "__builtin__ftrace", "__builtin__kprobes"];
+    let mut modules: Vec<String> = hook
+        .observations
+        .iter()
+        .filter(|o| o.source == "kmem_ftrace_ops")
+        .filter_map(|o| o.raw["callback_ref"]["module"].as_str())
+        .filter(|m| !GENERATED.contains(m))
+        .map(str::to_string)
+        .collect();
+    modules.sort();
+    modules.dedup();
+    if modules.is_empty() {
+        return false;
+    }
+    let packages: Vec<Option<String>> = modules.iter().map(|m| pkg_for_module(m)).collect();
+    let owner = Owner {
+        pids: Vec::new(),
+        exe: None,
+        exe_sha256: None,
+        // Every callback module must be packaged for the hook to be explained.
+        package: packages
+            .iter()
+            .all(Option::is_some)
+            .then(|| packages[0].clone())
+            .flatten(),
+        vendor: None,
+    };
+    hook.props
+        .insert("callback_modules".into(), serde_json::json!(modules));
+    hook.verdict = pkg_verdict(&owner);
+    hook.owner = Some(owner);
+    true
 }
 
 /// Collect PIDs from all group-C observations on this hook.

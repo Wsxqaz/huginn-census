@@ -85,6 +85,10 @@ host really is. See also `man ./dist/huginn.8`.
 | kprobes, uprobes, fprobes | `tracefs_dynamic_events` | tracefs `dynamic_events` | – |
 | kprobes (incl. BPF perf kprobes) | `tracefs_kprobes_list` | `/sys/kernel/debug/kprobes/list` | – |
 | kernel modules | `proc_modules` | `/proc/modules` (taint letters) | – |
+| kernel modules | `sys_module` | `/sys/module/*/initstate` (module kobjects) | – |
+| kernel modules | `kmem_module_list` | `modules` list, read from kernel memory | – |
+| kernel modules | `kmem_mod_tree` | `mod_tree` address-lookup tree, read from kernel memory | – |
+| ftrace callbacks | `kmem_ftrace_ops` | `ftrace_ops_list` and each ops' filter hash, read from kernel memory | – |
 | livepatches | `sys_livepatch` | `/sys/kernel/livepatch` | – |
 | netfilter hooks | `nfnetlink_hooks` | `NFNL_SUBSYS_HOOK` dump, per family/hook, in every network namespace | – |
 | fanotify listeners | `proc_fanotify` | fanotify fds in `/proc/*/fdinfo` | – |
@@ -109,12 +113,33 @@ and module kprobes never appear in `dynamic_events`. Probes on module symbols
 (`mod:sym`) are not checked, because they stay unregistered until the module
 loads.
 
+**Kernel memory.** The `kmem_*` collectors walk structures with no
+user-space API, or whose API is the code a rootkit hooks. They read
+`/proc/kcore` (read-only), find globals in `/proc/kallsyms`, and take every
+struct layout from the running kernel's BTF, so no offsets are compiled in.
+They need `CONFIG_PROC_KCORE`, `CONFIG_DEBUG_INFO_BTF` and
+`CONFIG_KALLSYMS_ALL`, and are skipped under `lockdown=confidentiality`.
+
+- **Modules** are compared across four views. A module that unlinks itself
+  from the `modules` list disappears from `lsmod`, `/proc/modules` and
+  kallsyms, but has to stay in `mod_tree` (the kernel uses it to attribute
+  code addresses) and in sysfs. A module seen by some views and not others is
+  `Inconsistent`.
+- **ftrace** callbacks name the code behind each function in
+  `enabled_functions`: `kprobe_ftrace_handler`, a BPF trampoline, livepatch,
+  or a module's own handler. A patched function no `ftrace_ops` covers, or an
+  ops patching a function `enabled_functions` doesn't list, is `Inconsistent`.
+  A callback that kallsyms can't name (a hidden module's memory, or memory no
+  module covers) also gets the `UnbackedCode` flag. A callback in a module
+  makes that module the hook's owner.
+
 **Groups column.** The groups (A, B, C, E) exist only for BPF. A dash means the
-collector has no independent view from another group. Apart from the kprobe
-check above, `Inconsistent` can't apply to those hooks yet.
+collector has no independent view from another group. Modules, ftrace and
+kprobes are cross-checked collector by collector instead, as described above.
 
 **Read-only.** huginn does not load BPF programs, add probes, write to kernel
-interfaces, or load modules. Querying netfilter hooks would make the kernel
+interfaces, or load modules. Kernel memory is only read, through
+`/proc/kcore`. Querying netfilter hooks would make the kernel
 auto-load `nfnetlink_hook.ko`, so that check only runs when the module is
 already loaded or built in. Otherwise it is reported as skipped. Run
 `modprobe nfnetlink_hook` yourself to include netfilter hooks.
@@ -135,6 +160,7 @@ Flags add detail:
   `kernel.bpf_stats_enabled=1`, because the run counters don't advance
   otherwise.
 - `OutOfTree` / `UnsignedModule`: from the kernel module taint letters.
+- `UnbackedCode`: an ftrace callback points at code kallsyms doesn't name.
 
 ## Building
 
@@ -157,8 +183,9 @@ tests/vm/run.py       # end-to-end tests in disposable VMs
 
 The VM suite boots clean Debian 12 (kernel 6.1) and Fedora 44 (6.19) cloud
 images under qemu/KVM without root. In each one it creates known hooks (pinned
-and process-held BPF programs, an fentry program, a kprobe, nft chains), scans,
-and checks the report. It also fails any scan that makes the kernel load a
+and process-held BPF programs, an fentry program, a kprobe, nft chains, and an
+out-of-tree module that hooks a function through ftrace, visible or unlinked
+from the module list), scans, and checks the report. It also fails any scan that makes the kernel load a
 module. See [tests/vm/README.md](tests/vm/README.md).
 
 ## Layout
@@ -180,6 +207,11 @@ PLAN.md             design notes and milestones
   by a running tool (bpftrace's, for example) show as `Orphan`/`Unexplained`.
 - **ftrace trampolines are not attributed.** A trampoline in `enabled_functions`
   is not yet joined back to the BPF program or link that installed it.
+- **Netfilter is not yet read from memory.** Walking each namespace's
+  `nf_hook_entries` would give netfilter a second view, and would cover
+  kernels without `CONFIG_NETFILTER_NETLINK_HOOK`. Other structures still to
+  walk: `kprobe_table`, livepatch, tracepoint probes, LSM hooks, notifier
+  chains.
 - **No load-time event view.** Source group D (BPF LSM ledger,
   `PERF_RECORD_BPF_EVENT`) is not collected.
 - **No liveness heartbeat.** `NotFiring` relies on the kernel's run counters,

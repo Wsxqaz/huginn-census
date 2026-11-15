@@ -103,6 +103,10 @@ Kernel module was loaded from outside the standard module search path.
 .TP
 .B UnsignedModule
 Kernel module lacks a valid cryptographic signature.
+.TP
+.B UnbackedCode
+An ftrace callback points at code kallsyms doesn't name: memory of a module
+hidden from the module list, or memory no module covers at all.
 .SH SOURCE GROUPS
 huginn reads from five independent kernel structures.  A hook visible in some
 but not all of the groups that ran is flagged \fBInconsistent\fR.
@@ -121,6 +125,13 @@ Load-time events (future; not yet collected).
 .TP
 .B E
 Attach sites: tracefs \fBenabled_functions\fR direct-call trampolines.
+.PP
+Other hook classes are cross-checked collector by collector.  Kernel modules
+are compared across \fB/proc/modules\fR, sysfs, and the \fBmodules\fR list
+and \fBmod_tree\fR read from kernel memory.  Patched functions in
+\fBenabled_functions\fR are compared with the registered \fBftrace_ops\fR
+filters read from kernel memory.  Trace kprobes in \fBdynamic_events\fR are
+compared with \fBkprobes/list\fR.
 .SH FILES
 .TP
 .B /proc/kallsyms
@@ -137,6 +148,14 @@ Loaded kernel module list.
 .TP
 .B /sys/kernel/livepatch/
 Loaded livepatch patches.
+.TP
+.B /sys/module/*/initstate
+Loaded modules, from their sysfs kobjects.
+.TP
+.B /proc/kcore
+Kernel memory, read only, to walk \fBmodules\fR, \fBmod_tree\fR and
+\fBftrace_ops_list\fR.  Struct layouts come from
+\fB/sys/kernel/btf/vmlinux\fR and addresses from \fB/proc/kallsyms\fR.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -177,6 +196,12 @@ only queries it when the module is already loaded or built in.  Otherwise the
 check is reported as skipped; run \fBmodprobe nfnetlink_hook\fR first to
 include netfilter hooks.  Kernels built without
 \fBCONFIG_NETFILTER_NETLINK_HOOK\fR cannot report netfilter hooks at all.
+.PP
+The kernel-memory collectors read \fB/proc/kcore\fR, which needs
+\fBCAP_SYS_RAWIO\fR, \fBCONFIG_PROC_KCORE\fR, \fBCONFIG_DEBUG_INFO_BTF\fR and
+\fBCONFIG_KALLSYMS_ALL\fR, and is refused under
+\fBlockdown=confidentiality\fR (\fBintegrity\fR is fine).  Without them those
+collectors are reported as skipped.
 .PP
 huginn requires root because several kernel interfaces (\fBtracefs\fR,
 \fB/proc/*/fdinfo\fR for other processes, \fBBPF_PROG_GET_NEXT_ID\fR on

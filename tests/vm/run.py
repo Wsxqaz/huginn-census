@@ -37,7 +37,9 @@ DISTROS = {
         "url": "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2",
         "sums": "https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS",
         "algo": "sha512",
-        "packages": ["bpftool", "bpftrace", "python3"],
+        "packages": ["bpftool", "bpftrace", "python3", "gcc", "make"],
+        # Run once in the golden image after packages; headers must match the booted kernel.
+        "provision": "sudo apt-get install -y linux-headers-$(uname -r)",
         # Collector -> text its skip reason must contain for the skip to be expected.
         "allowed_skips": {"nfnetlink_hooks": "CONFIG_NETFILTER_NETLINK_HOOK not built"},
     },
@@ -45,7 +47,8 @@ DISTROS = {
         "url": "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2",
         "sums": "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-44-1.7-x86_64-CHECKSUM",
         "algo": "sha256",
-        "packages": ["bpftool", "bpftrace", "nftables", "python3"],
+        "packages": ["bpftool", "bpftrace", "nftables", "python3", "gcc", "make"],
+        "provision": "sudo dnf install -y kernel-devel-$(uname -r)",
         "allowed_skips": {"nfnetlink_hooks": "nfnetlink_hook module not loaded"},
     },
 }
@@ -62,6 +65,10 @@ CORE_COLLECTORS = [
     "tracefs_enabled_functions",
     "tracefs_dynamic_events",
     "tracefs_kprobes_list",
+    "sys_module",
+    "kmem_module_list",
+    "kmem_mod_tree",
+    "kmem_ftrace_ops",
 ]
 
 
@@ -91,6 +98,8 @@ def build_stage(stage: Path) -> None:
         obj = bpf_out / (src.name[: -len(".c")] + ".o")
         run(["clang", "-O2", "-g", "-target", "bpf", "-c", src, "-o", obj])
     shutil.copytree(HERE / "fixtures/bin", stage / "bin")
+    # Kernel modules are built in the guest, against its own headers.
+    shutil.copytree(HERE / "fixtures/kmod", stage / "kmod")
 
 
 # ── images ──────────────────────────────────────────────────────────────────
@@ -252,7 +261,7 @@ GOLDEN_RESET = (
 def golden_image(name: str) -> Path:
     """Base image plus test tooling, provisioned once and then only used read-only."""
     distro = DISTROS[name]
-    recipe = json.dumps([distro["url"], distro["packages"], GOLDEN_RESET])
+    recipe = json.dumps([distro["url"], distro["packages"], distro["provision"], GOLDEN_RESET])
     tag = hashlib.sha256(recipe.encode()).hexdigest()[:10]
     path = CACHE / "golden" / f"{name}-{tag}.qcow2"
     if path.exists():
@@ -264,6 +273,7 @@ def golden_image(name: str) -> Path:
         guest = Guest(Path(tmp), base, distro["packages"], disk_size="10G")
         try:
             guest.wait_ready()
+            guest.ssh(distro["provision"])
             guest.ssh(GOLDEN_RESET)
         finally:
             guest.shutdown()
@@ -319,8 +329,13 @@ def hook_problems(hook: dict, expect: dict) -> list[str]:
     for s in expect.get("sources_include", []):
         if s not in sources:
             probs.append(f"not seen by {s} (sources: {sorted(sources)})")
+    for s in expect.get("sources_exclude", []):
+        if s in sources:
+            probs.append(f"unexpectedly seen by {s}")
     if "verdict_in" in expect and hook["verdict"] not in expect["verdict_in"]:
-        probs.append(f"verdict {hook['verdict']}, wanted one of {expect['verdict_in']}")
+        why = hook.get("props", {}).get("inconsistency")
+        probs.append(f"verdict {hook['verdict']}, wanted one of {expect['verdict_in']}"
+                     + (f" ({why})" if why else ""))
     for f in expect.get("flags_include", []):
         if f not in flags:
             probs.append(f"missing flag {f} (flags: {sorted(flags)})")

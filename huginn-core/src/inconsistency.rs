@@ -33,6 +33,22 @@
 //!   Probes on a module symbol (`mod:sym`) are skipped, because they stay
 //!   unregistered until the module loads. fprobes use ftrace, not kprobes.
 //!
+//! For `KernelModule` hooks, four views that read different structures:
+//! `/proc/modules` and `kmem_module_list` (the `modules` list, through the
+//! show function and directly from memory), `kmem_mod_tree` (the address
+//! lookup tree) and `sys_module` (module kobjects). A module seen by some and
+//! missing from others that ran → `Inconsistent`. Unlinking from `modules`
+//! hides a module from lsmod and kallsyms but not from `mod_tree` or sysfs.
+//!
+//! For `Ftrace` hooks, `enabled_functions` (the patched call sites) against
+//! `kmem_ftrace_ops` (the registered callbacks and their filters):
+//! - a patched function no ftrace_ops filter covers, or an enabled ops filter
+//!   entry `enabled_functions` doesn't list → `Inconsistent`. Skipped while
+//!   any enabled ops has an empty filter, since that patches every function.
+//! - a callback that kallsyms can't name → `Inconsistent` and
+//!   `Flag::UnbackedCode`, whether it lies in a hidden module's memory or in
+//!   no module at all.
+//!
 //! # NotFiring / heartbeat
 //! A BPF prog with `run_cnt == 0` and `run_time_ns == 0` has never been
 //! triggered since it was loaded.  This may indicate a misconfigured hook or
@@ -61,20 +77,138 @@ pub struct ScanMeta {
     /// Collectors (by name) that returned `Ok`, for checks between sources that
     /// share a group.
     pub ran_sources: HashSet<String>,
+    /// Some enabled ftrace_ops has an empty filter, so every function is patched.
+    pub ftrace_patches_all: bool,
 }
 
 const DYNAMIC_EVENTS: &str = "tracefs_dynamic_events";
 const KPROBES_LIST: &str = "tracefs_kprobes_list";
+const MODULE_VIEWS: &[&str] = &[
+    "proc_modules",
+    "kmem_module_list",
+    "kmem_mod_tree",
+    "sys_module",
+];
+const ENABLED_FUNCTIONS: &str = "tracefs_enabled_functions";
+const FTRACE_OPS: &str = "kmem_ftrace_ops";
+
+/// True if an enabled ftrace_ops patches every function. Computed over all hooks
+/// before the per-hook checks.
+pub fn ftrace_patches_all<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> bool {
+    hooks.into_iter().flat_map(|h| &h.observations).any(|o| {
+        o.source == FTRACE_OPS
+            && o.raw.get("filter").and_then(|f| f.as_str()) == Some("all")
+            && o.raw.get("enabled").and_then(|e| e.as_bool()) != Some(false)
+    })
+}
 
 /// Apply consistency checks to one hook.
 pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
     if matches!(hook.class, HookClass::BpfProg | HookClass::BpfLink) {
         check_bpf_visibility(hook, meta);
     }
-    if hook.class == HookClass::Kprobe {
-        check_kprobe_table(hook, meta);
+    match hook.class {
+        HookClass::Kprobe => check_kprobe_table(hook, meta),
+        HookClass::KernelModule => check_module_views(hook, meta),
+        HookClass::Ftrace => {
+            check_ftrace_views(hook, meta);
+            check_callbacks(hook);
+        }
+        _ => {}
     }
     check_not_firing(hook);
+}
+
+fn mark_inconsistent(hook: &mut Hook, why: String) {
+    hook.verdict = Verdict::Inconsistent;
+    let text = match hook.props.get("inconsistency").and_then(|v| v.as_str()) {
+        Some(prev) => format!("{prev}; {why}"),
+        None => why,
+    };
+    hook.props.insert("inconsistency".into(), text.into());
+}
+
+fn check_module_views(hook: &mut Hook, meta: &ScanMeta) {
+    let seen: Vec<&str> = MODULE_VIEWS
+        .iter()
+        .copied()
+        .filter(|v| hook.observations.iter().any(|o| o.source == *v))
+        .collect();
+    let missing: Vec<&str> = MODULE_VIEWS
+        .iter()
+        .copied()
+        .filter(|v| meta.ran_sources.contains(*v) && !seen.contains(v))
+        .collect();
+    if !seen.is_empty() && !missing.is_empty() {
+        mark_inconsistent(
+            hook,
+            format!(
+                "module seen by {} but missing from {}",
+                seen.join(", "),
+                missing.join(", ")
+            ),
+        );
+    }
+}
+
+fn check_ftrace_views(hook: &mut Hook, meta: &ScanMeta) {
+    if meta.ftrace_patches_all
+        || !meta.ran_sources.contains(ENABLED_FUNCTIONS)
+        || !meta.ran_sources.contains(FTRACE_OPS)
+    {
+        return;
+    }
+    let patched = hook
+        .observations
+        .iter()
+        .any(|o| o.source == ENABLED_FUNCTIONS);
+    let ops = hook.observations.iter().filter(|o| o.source == FTRACE_OPS);
+    let has_ops = ops.clone().next().is_some();
+    let has_enabled_ops = ops
+        .clone()
+        .any(|o| o.raw.get("enabled").and_then(|e| e.as_bool()) == Some(true));
+    if patched && !has_ops {
+        mark_inconsistent(
+            hook,
+            "patched in enabled_functions, but no registered ftrace_ops filter covers it".into(),
+        );
+    } else if has_enabled_ops && !patched {
+        mark_inconsistent(
+            hook,
+            "an enabled ftrace_ops patches it, but enabled_functions doesn't list it".into(),
+        );
+    }
+}
+
+fn check_callbacks(hook: &mut Hook) {
+    let mut unbacked = Vec::new();
+    for o in hook.observations.iter().filter(|o| o.source == FTRACE_OPS) {
+        let r = &o.raw["callback_ref"];
+        let callback = o.raw["callback"].as_str().unwrap_or("?").to_string();
+        match r["backing"].as_str() {
+            Some("module_memory_only") => unbacked.push((
+                callback,
+                format!(
+                    "callback lies in module {}, which kallsyms and the module list don't show",
+                    r["module"].as_str().unwrap_or("?")
+                ),
+            )),
+            Some("none") => unbacked.push((
+                callback.clone(),
+                format!("callback {callback} is in no module and has no symbol"),
+            )),
+            _ => {}
+        }
+    }
+    unbacked.sort();
+    unbacked.dedup();
+    for (callback, why) in unbacked {
+        let flag = Flag::UnbackedCode(callback);
+        if !hook.flags.contains(&flag) {
+            hook.flags.push(flag);
+        }
+        mark_inconsistent(hook, why);
+    }
 }
 
 fn check_kprobe_table(hook: &mut Hook, meta: &ScanMeta) {
@@ -89,20 +223,17 @@ fn check_kprobe_table(hook: &mut Hook, meta: &ScanMeta) {
             .filter(|o| o.raw.get("module").is_none_or(|m| m.is_null()))
             .count()
     };
-    let mut missing = Vec::new();
-    for kind in ["kprobe", "kretprobe"] {
-        let traced = count(DYNAMIC_EVENTS, "kind", kind);
-        let registered = count(KPROBES_LIST, "type", kind);
-        if traced > registered {
-            missing.push(format!(
-                "{traced} {kind} in dynamic_events, {registered} in kprobes/list"
-            ));
-        }
-    }
-    if !missing.is_empty() {
-        hook.verdict = Verdict::Inconsistent;
-        hook.props
-            .insert("inconsistency".into(), missing.join("; ").into());
+    let missing: Vec<String> = ["kprobe", "kretprobe"]
+        .into_iter()
+        .filter_map(|kind| {
+            let traced = count(DYNAMIC_EVENTS, "kind", kind);
+            let registered = count(KPROBES_LIST, "type", kind);
+            (traced > registered)
+                .then(|| format!("{traced} {kind} in dynamic_events, {registered} in kprobes/list"))
+        })
+        .collect();
+    for why in missing {
+        mark_inconsistent(hook, why);
     }
 }
 
@@ -163,10 +294,12 @@ mod tests {
         ScanMeta {
             ran_groups: ran.iter().copied().collect(),
             groups_with_obs: with_obs.iter().copied().collect(),
-            ran_sources: [DYNAMIC_EVENTS, KPROBES_LIST]
-                .into_iter()
-                .map(String::from)
+            ran_sources: [DYNAMIC_EVENTS, KPROBES_LIST, ENABLED_FUNCTIONS, FTRACE_OPS]
+                .iter()
+                .chain(MODULE_VIEWS)
+                .map(|s| s.to_string())
                 .collect(),
+            ftrace_patches_all: false,
         }
     }
 
@@ -191,6 +324,138 @@ mod tests {
 
     fn registered(kind: &str) -> (&'static str, serde_json::Value) {
         (KPROBES_LIST, json!({"type": kind, "module": null}))
+    }
+
+    fn hook_of(class: HookClass, obs: &[(&str, serde_json::Value)]) -> crate::model::Hook {
+        let mut h = kprobe_hook(obs);
+        h.class = class;
+        h
+    }
+
+    fn all_meta() -> ScanMeta {
+        meta(&[SourceGroup::Other], &[SourceGroup::Other])
+    }
+
+    #[test]
+    fn module_in_every_view_is_consistent() {
+        let obs: Vec<_> = MODULE_VIEWS.iter().map(|v| (*v, json!({}))).collect();
+        let mut h = hook_of(HookClass::KernelModule, &obs);
+        check_hook(&mut h, &all_meta());
+        assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+
+    #[test]
+    fn module_unlinked_from_list_is_inconsistent() {
+        let mut h = hook_of(
+            HookClass::KernelModule,
+            &[("kmem_mod_tree", json!({})), ("sys_module", json!({}))],
+        );
+        check_hook(&mut h, &all_meta());
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.props["inconsistency"],
+            "module seen by kmem_mod_tree, sys_module but missing from proc_modules, kmem_module_list"
+        );
+    }
+
+    #[test]
+    fn module_views_that_did_not_run_are_not_missing() {
+        let mut h = hook_of(HookClass::KernelModule, &[("proc_modules", json!({}))]);
+        let mut m = all_meta();
+        for v in &MODULE_VIEWS[1..] {
+            m.ran_sources.remove(*v);
+        }
+        check_hook(&mut h, &m);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+
+    fn ops(
+        enabled: bool,
+        backing: &str,
+        module: Option<&str>,
+    ) -> (&'static str, serde_json::Value) {
+        (
+            FTRACE_OPS,
+            json!({
+                "callback": "cb",
+                "enabled": enabled,
+                "filter": "list",
+                "callback_ref": {"backing": backing, "module": module},
+            }),
+        )
+    }
+
+    #[test]
+    fn patched_function_with_its_ops_is_consistent() {
+        let mut h = hook_of(
+            HookClass::Ftrace,
+            &[(ENABLED_FUNCTIONS, json!({})), ops(true, "kallsyms", None)],
+        );
+        check_hook(&mut h, &all_meta());
+        assert_eq!(h.verdict, Verdict::Unexplained);
+        assert!(h.flags.is_empty());
+    }
+
+    #[test]
+    fn patched_function_without_ops_is_inconsistent() {
+        let mut h = hook_of(HookClass::Ftrace, &[(ENABLED_FUNCTIONS, json!({}))]);
+        check_hook(&mut h, &all_meta());
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+    }
+
+    #[test]
+    fn enabled_ops_hidden_from_enabled_functions_is_inconsistent() {
+        let mut h = hook_of(HookClass::Ftrace, &[ops(true, "kallsyms", None)]);
+        check_hook(&mut h, &all_meta());
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+
+        // A disabled ops patches nothing yet.
+        let mut h = hook_of(HookClass::Ftrace, &[ops(false, "kallsyms", None)]);
+        check_hook(&mut h, &all_meta());
+        assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+
+    #[test]
+    fn trace_all_ops_suspends_site_check() {
+        let mut h = hook_of(HookClass::Ftrace, &[(ENABLED_FUNCTIONS, json!({}))]);
+        let mut m = all_meta();
+        m.ftrace_patches_all = true;
+        check_hook(&mut h, &m);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+
+    #[test]
+    fn callback_in_hidden_module_is_flagged() {
+        let mut h = hook_of(
+            HookClass::Ftrace,
+            &[
+                (ENABLED_FUNCTIONS, json!({})),
+                ops(true, "module_memory_only", Some("hgn_hide")),
+            ],
+        );
+        check_hook(&mut h, &all_meta());
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(h.flags, vec![Flag::UnbackedCode("cb".into())]);
+        assert!(
+            h.props["inconsistency"]
+                .as_str()
+                .unwrap()
+                .contains("module hgn_hide")
+        );
+    }
+
+    #[test]
+    fn ftrace_patches_all_needs_enabled_all_filter() {
+        let all = hook_of(
+            HookClass::Ftrace,
+            &[(FTRACE_OPS, json!({"filter": "all", "enabled": true}))],
+        );
+        let off = hook_of(
+            HookClass::Ftrace,
+            &[(FTRACE_OPS, json!({"filter": "all", "enabled": false}))],
+        );
+        assert!(ftrace_patches_all([&all]));
+        assert!(!ftrace_patches_all([&off]));
     }
 
     #[test]

@@ -1,0 +1,23 @@
+{
+  "hooks": [
+    {
+      "desc": "module seen by all four views, flagged out-of-tree and unsigned",
+      "match": {"class": "kernel_module", "ref_kind": "module", "ref_value": "hgn_hook"},
+      "expect": {
+        "sources_include": ["proc_modules", "sys_module", "kmem_module_list", "kmem_mod_tree"],
+        "verdict_in": ["unexplained"],
+        "flags_include": ["out_of_tree", "unsigned_module"]
+      }
+    },
+    {
+      "desc": "ftrace site on do_unlinkat attributed to the module's callback",
+      "match": {"class": "ftrace", "ref_kind": "function", "ref_value": "do_unlinkat"},
+      "expect": {
+        "sources_include": ["tracefs_enabled_functions", "kmem_ftrace_ops"],
+        "observations_include": [{"callback": "hgn_callback [hgn_hook]"}],
+        "verdict_in": ["unexplained"],
+        "flags_exclude": ["unbacked_code"]
+      }
+    }
+  ]
+}

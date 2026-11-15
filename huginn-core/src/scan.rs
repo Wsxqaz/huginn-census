@@ -25,6 +25,10 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     for collector in collectors {
         let observed = match collector.collect_with_gaps() {
             Ok((observed, gaps)) => {
+                // Cross-source checks compare complete views only.
+                if gaps.is_empty() {
+                    ran_sources.insert(collector.name().to_string());
+                }
                 skipped.extend(gaps.into_iter().map(|reason| SkippedCheck {
                     collector: collector.name().to_string(),
                     reason,
@@ -47,7 +51,6 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         };
 
         ran_groups.insert(collector.group());
-        ran_sources.insert(collector.name().to_string());
         if !observed.is_empty() {
             groups_with_obs.insert(collector.group());
         }
@@ -82,6 +85,7 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         ran_groups,
         groups_with_obs,
         ran_sources,
+        ftrace_patches_all: inconsistency::ftrace_patches_all(hooks.values()),
     };
     for hook in hooks.values_mut() {
         attribution::attribute_hook(hook);

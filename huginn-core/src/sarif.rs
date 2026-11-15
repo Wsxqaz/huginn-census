@@ -99,6 +99,7 @@ fn flag_name(f: &Flag) -> String {
         Flag::UnsignedModule => "UnsignedModule".into(),
         Flag::RiskyHelper(s) => format!("RiskyHelper({s})"),
         Flag::HidingTarget(s) => format!("HidingTarget({s})"),
+        Flag::UnbackedCode(s) => format!("UnbackedCode({s})"),
     }
 }
 

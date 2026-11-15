@@ -5,6 +5,7 @@ use huginn_core::Collector;
 
 pub mod bpf;
 pub mod fanotify;
+pub mod kmem;
 pub mod livepatch;
 pub mod modules;
 pub mod nfnetlink;
@@ -15,6 +16,9 @@ pub mod tracefs;
 pub fn all() -> Vec<Box<dyn Collector>> {
     vec![
         Box::new(modules::ProcModules),
+        Box::new(modules::SysModule),
+        Box::new(kmem::modules::KmemModuleList),
+        Box::new(kmem::modules::KmemModTree),
         Box::new(livepatch::SysLivepatch),
         Box::new(bpf::prog_idr::BpfProgIdr),
         Box::new(bpf::kallsyms::BpfKallsyms),
@@ -23,6 +27,7 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(fanotify::ProcFanotify),
         Box::new(nfnetlink::NfnetlinkHooks),
         Box::new(tracefs::EnabledFunctions),
+        Box::new(kmem::ftrace::KmemFtraceOps),
         Box::new(tracefs::DynamicEvents),
         Box::new(tracefs::KprobesList),
     ]

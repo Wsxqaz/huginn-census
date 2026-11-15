@@ -23,9 +23,10 @@ root, no libvirt.
 2. **Images.** The first time a distro is used, its official cloud image is
    downloaded to `~/.cache/huginn-vmtest/images/` and checked against the
    distro's published checksum. It is then provisioned once with the test
-   tooling (`bpftool`, `bpftrace`, `python3`, and on Fedora `nftables`) into a
-   read-only "golden" image. Changing a
-   distro's entry in `run.py` builds a new golden image.
+   tooling (`bpftool`, `bpftrace`, `python3`, `gcc`, `make`, headers for the
+   image's own kernel, and on Fedora `nftables`) into a read-only "golden"
+   image. Test kernel modules in `fixtures/kmod` are built inside the guest.
+   Changing a distro's entry in `run.py` builds a new golden image.
 3. **Boot.** Each scenario gets a copy-on-write disk on top of the golden
    image, a fresh SSH key, and a new cloud-init instance ID. The guest uses
    qemu's built-in user networking; SSH is forwarded to a random localhost port.
@@ -58,7 +59,7 @@ with the text the skip reason must contain.
 `match` picks hooks by `class`, `ref_kind`, `ref_value`, and `raw` (key/value
 pairs that at least one observation's raw data must contain). At least one
 matching hook must satisfy every `expect` key: `groups_include`,
-`groups_exclude`, `sources_include`, `observations_include` (raw subsets that
+`groups_exclude`, `sources_include`, `sources_exclude`, `observations_include` (raw subsets that
 must each match some observation), `observations_exclude` (raw subsets no
 observation may match), `verdict_in`, `flags_include`,
 `flags_exclude`, `owner_exe_contains`, `owner_package`.

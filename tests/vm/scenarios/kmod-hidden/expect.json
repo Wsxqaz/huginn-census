@@ -1,0 +1,23 @@
+{
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "unlinked module is still in mod_tree and sysfs, so the views disagree",
+      "match": {"class": "kernel_module", "ref_kind": "module", "ref_value": "hgn_hook"},
+      "expect": {
+        "sources_include": ["sys_module", "kmem_mod_tree"],
+        "sources_exclude": ["proc_modules", "kmem_module_list"],
+        "verdict_in": ["inconsistent"]
+      }
+    },
+    {
+      "desc": "ftrace callback lies in the hidden module's memory, which kallsyms no longer names",
+      "match": {"class": "ftrace", "ref_kind": "function", "ref_value": "do_unlinkat"},
+      "expect": {
+        "sources_include": ["tracefs_enabled_functions", "kmem_ftrace_ops"],
+        "verdict_in": ["inconsistent"],
+        "flags_include": ["unbacked_code"]
+      }
+    }
+  ]
+}

@@ -1,6 +1,53 @@
-//! Loaded kernel modules from /proc/modules (kernel/module/procfs.c `m_show`).
+//! Loaded kernel modules from /proc/modules (kernel/module/procfs.c `m_show`) and
+//! from sysfs, which reads the module kobjects instead of the `modules` list.
 
 use std::fs;
+
+/// `/sys/module/<name>` for each loadable module. Built-in modules with
+/// parameters also have a directory there, but only loaded ones have `initstate`.
+pub struct SysModule;
+
+impl Collector for SysModule {
+    fn name(&self) -> &'static str {
+        "sys_module"
+    }
+    fn group(&self) -> SourceGroup {
+        SourceGroup::Other
+    }
+    fn collect(&self) -> Result<Vec<Observed>, CollectError> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir("/sys/module")? {
+            let dir = entry?.path();
+            let Ok(state) = fs::read_to_string(dir.join("initstate")) else {
+                continue;
+            };
+            let read = |f: &str| {
+                fs::read_to_string(dir.join(f))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            };
+            let name = dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let taints = read("taint").unwrap_or_default();
+            out.push(Observed {
+                class: HookClass::KernelModule,
+                kernel_ref: KernelRef::Module(name),
+                attach_point: None,
+                raw: json!({
+                    "initstate": state.trim(),
+                    "refcnt": read("refcnt").and_then(|r| r.parse::<i64>().ok()),
+                    "taints": taints,
+                    "out_of_tree": taints.contains('O'),
+                    "unsigned": taints.contains('E'),
+                }),
+            });
+        }
+        Ok(out)
+    }
+}
 
 use huginn_core::{CollectError, Collector, HookClass, KernelRef, Observed, SourceGroup};
 use serde_json::json;
@@ -121,6 +168,25 @@ mod tests {
         let o = parse_line("foo 8192 0 - Unloading 0x0000000000000000 (O-)").unwrap();
         assert_eq!(o.raw["taints"], "O");
         assert_eq!(o.raw["state"], "Unloading");
+    }
+
+    #[test]
+    fn sysfs_agrees_with_proc_modules_here() {
+        let mut proc: Vec<_> = ProcModules
+            .collect()
+            .unwrap()
+            .into_iter()
+            .map(|o| o.kernel_ref)
+            .collect();
+        let mut sys: Vec<_> = SysModule
+            .collect()
+            .unwrap()
+            .into_iter()
+            .map(|o| o.kernel_ref)
+            .collect();
+        proc.sort();
+        sys.sort();
+        assert_eq!(proc, sys);
     }
 
     #[test]

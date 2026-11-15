@@ -114,6 +114,9 @@ pub enum Flag {
     DeletedExe,
     MemfdExe,
     NotFiring,
+    /// The hook calls code that kallsyms doesn't name: memory of a module hidden
+    /// from the module list, or memory no module or symbol covers at all.
+    UnbackedCode(String),
 }
 
 /// A kernel hook with every observation of it and the conclusions drawn.
