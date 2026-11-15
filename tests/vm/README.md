@@ -58,5 +58,6 @@ with the text the skip reason must contain.
 `match` picks hooks by `class`, `ref_kind`, `ref_value`, and `raw` (key/value
 pairs that at least one observation's raw data must contain). At least one
 matching hook must satisfy every `expect` key: `groups_include`,
-`groups_exclude`, `sources_include`, `verdict_in`, `flags_include`,
+`groups_exclude`, `sources_include`, `observations_include` (raw subsets that
+must each match some observation), `verdict_in`, `flags_include`,
 `flags_exclude`, `owner_exe_contains`, `owner_package`.

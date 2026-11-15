@@ -1,4 +1,7 @@
-# The operator loads nfnetlink_hook (huginn never does), then an nft inet chain hooks input.
+# The operator loads nfnetlink_hook (huginn never does). Two tables each hook input:
+# a firewall chain and a second chain beside it, which must stay a separate hook.
 modprobe nfnetlink_hook
 nft add table inet hgn
 nft add chain inet hgn input '{ type filter hook input priority 0; }'
+nft add table inet rogue
+nft add chain inet rogue input '{ type filter hook input priority -10; }'

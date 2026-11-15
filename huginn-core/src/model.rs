@@ -56,6 +56,13 @@ pub enum KernelRef {
     /// A patched or probed kernel function, as `symbol` or `symbol [module]`.
     /// enabled_functions does not print addresses, so the symbol is the key.
     Function(String),
+    /// An nftables base chain, named as nft names it (`inet hgn input`). Every chain
+    /// runs through the same `nft_do_chain_*` function, so the function cannot be the key.
+    NftChain {
+        family: String,
+        table: String,
+        chain: String,
+    },
     /// Anything without a better identity, e.g. a tracefs event `group/event`.
     Other(String),
 }

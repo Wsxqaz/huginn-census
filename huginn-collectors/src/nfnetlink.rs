@@ -45,7 +45,13 @@ const NFNLA_HOOK_CHAIN_INFO: u16 = 6;
 const NFNLA_HOOK_INFO_DESC: u16 = 1;
 const NFNLA_HOOK_INFO_TYPE: u16 = 2;
 
+const NFNL_HOOK_TYPE_NFTABLES: u32 = 1;
 const NFNL_HOOK_TYPE_BPF: u32 = 2;
+
+// nfnl_hook_chain_desc_attributes
+const NFNLA_CHAIN_TABLE: u16 = 1;
+const NFNLA_CHAIN_FAMILY: u16 = 2;
+const NFNLA_CHAIN_NAME: u16 = 3;
 
 const NFNLA_HOOK_BPF_ID: u16 = 1;
 
@@ -243,12 +249,50 @@ fn nla_be32(value: &[u8]) -> Option<u32> {
     }
 }
 
-fn nla_u32(value: &[u8]) -> Option<u32> {
-    if value.len() >= 4 {
-        Some(u32::from_ne_bytes(value[..4].try_into().unwrap()))
-    } else {
-        None
+/// The chain's table family; accept a u8 or a big-endian u32 encoding.
+fn nla_family(value: &[u8]) -> Option<u32> {
+    match value.len() {
+        1..=3 => Some(u32::from(value[0])),
+        _ => nla_be32(value),
     }
+}
+
+/// Table family as nft spells it (`nft list chain inet t c`).
+fn nft_family_name(nfproto: u32) -> String {
+    match nfproto {
+        1 => "inet".into(),
+        2 => "ip".into(),
+        3 => "arp".into(),
+        5 => "netdev".into(),
+        7 => "bridge".into(),
+        10 => "ip6".into(),
+        n => n.to_string(),
+    }
+}
+
+/// The identity a netfilter hook entry is merged and diffed on.
+fn hook_key(entry: &HookEntry, query_family: &str) -> KernelRef {
+    if let Some(id) = entry.bpf_prog_id {
+        return KernelRef::Other(format!("nf_bpf:{id}"));
+    }
+    if entry.chain_type == Some(NFNL_HOOK_TYPE_NFTABLES)
+        && let (Some(table), Some(chain)) = (&entry.chain_table, &entry.chain_name)
+    {
+        let family = entry
+            .chain_family
+            .map(nft_family_name)
+            .unwrap_or_else(|| query_family.to_string());
+        return KernelRef::NftChain {
+            family,
+            table: table.clone(),
+            chain: chain.clone(),
+        };
+    }
+    let function = entry.function_name.clone().unwrap_or_default();
+    KernelRef::Function(match &entry.module_name {
+        Some(m) if !m.is_empty() => format!("{function} [{m}]"),
+        _ => function,
+    })
 }
 
 // ── parse one HOOK_GET response message ──────────────────────────────────
@@ -261,6 +305,7 @@ struct HookEntry {
     module_name: Option<String>,
     bpf_prog_id: Option<u32>,
     chain_type: Option<u32>,
+    chain_family: Option<u32>,
     chain_table: Option<String>,
     chain_name: Option<String>,
 }
@@ -276,7 +321,7 @@ fn parse_hook_msg(msg: &[u8], _family: u8) -> Option<HookEntry> {
     for (typ, val) in NlaIter::new(&msg[payload_off..]) {
         match typ {
             NFNLA_HOOK_HOOKNUM => entry.hooknum = nla_be32(val),
-            NFNLA_HOOK_PRIORITY => entry.priority = nla_u32(val).map(|v| v as i32),
+            NFNLA_HOOK_PRIORITY => entry.priority = nla_be32(val).map(|v| v as i32),
             NFNLA_HOOK_FUNCTION_NAME => entry.function_name = Some(nla_str(val)),
             NFNLA_HOOK_MODULE_NAME => entry.module_name = Some(nla_str(val)),
             NFNLA_HOOK_CHAIN_INFO => {
@@ -299,11 +344,11 @@ fn parse_hook_msg(msg: &[u8], _family: u8) -> Option<HookEntry> {
                         }
                     }
                 } else if let Some(desc) = desc_bytes {
-                    // nftables: NFNLA_CHAIN_TABLE + NFNLA_CHAIN_NAME
                     for (dtyp, dval) in NlaIter::new(desc) {
                         match dtyp {
-                            1 => entry.chain_table = Some(nla_str(dval)), // NFNLA_CHAIN_TABLE
-                            3 => entry.chain_name = Some(nla_str(dval)),  // NFNLA_CHAIN_NAME
+                            NFNLA_CHAIN_TABLE => entry.chain_table = Some(nla_str(dval)),
+                            NFNLA_CHAIN_FAMILY => entry.chain_family = nla_family(dval),
+                            NFNLA_CHAIN_NAME => entry.chain_name = Some(nla_str(dval)),
                             _ => {}
                         }
                     }
@@ -462,25 +507,9 @@ impl Collector for NfnetlinkHooks {
                         .unwrap_or_else(|| hooknum.to_string());
                     let attach_point = format!("{family_name}/{hook_name}");
 
-                    // If this is a BPF netfilter link, its kernel_ref is the prog id;
-                    // otherwise use the function name as the ref.
-                    let (class, kernel_ref) = if entry.bpf_prog_id.is_some() {
-                        // We don't have the tag here — the scan engine will
-                        // cross-reference by bpf_prog_id via prog_idr observations.
-                        (
-                            HookClass::Netfilter,
-                            KernelRef::Other(format!("nf_bpf:{}", entry.bpf_prog_id.unwrap())),
-                        )
-                    } else {
-                        (
-                            HookClass::Netfilter,
-                            KernelRef::Function(entry.function_name.clone().unwrap_or_default()),
-                        )
-                    };
-
                     out.push(Observed {
-                        class,
-                        kernel_ref,
+                        class: HookClass::Netfilter,
+                        kernel_ref: hook_key(&entry, family_name),
                         attach_point: Some(attach_point.clone()),
                         raw: json!({
                             "family":          family_name,
@@ -490,6 +519,7 @@ impl Collector for NfnetlinkHooks {
                             "function_name":   entry.function_name,
                             "module_name":     entry.module_name,
                             "chain_type":      entry.chain_type,
+                            "chain_family":    entry.chain_family.map(nft_family_name),
                             "chain_table":     entry.chain_table,
                             "chain_name":      entry.chain_name,
                             "bpf_prog_id":     entry.bpf_prog_id,
@@ -538,6 +568,80 @@ mod tests {
         assert_eq!(hooknum_name("ipv4", 2), "forward");
         assert_eq!(hooknum_name("arp", 1), "out");
         assert_eq!(hooknum_name("bridge", 99), "99");
+    }
+
+    fn nla(typ: u16, payload: &[u8]) -> Vec<u8> {
+        let mut v = ((NLA_HDRLEN + payload.len()) as u16).to_ne_bytes().to_vec();
+        v.extend(typ.to_ne_bytes());
+        v.extend(payload);
+        v.resize(nl_align(v.len()), 0);
+        v
+    }
+
+    fn hook_msg(attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut m = vec![0u8; NLMSG_HDRLEN + NFGENMSG_LEN];
+        m.extend(attrs.concat());
+        m
+    }
+
+    fn nft_chain(table: &str, family: u8, chain: &str) -> Vec<u8> {
+        let desc = [
+            nla(NFNLA_CHAIN_TABLE, format!("{table}\0").as_bytes()),
+            nla(NFNLA_CHAIN_FAMILY, &[family]),
+            nla(NFNLA_CHAIN_NAME, format!("{chain}\0").as_bytes()),
+        ]
+        .concat();
+        let info = [
+            nla(NFNLA_HOOK_INFO_DESC | 0x8000, &desc),
+            nla(NFNLA_HOOK_INFO_TYPE, &NFNL_HOOK_TYPE_NFTABLES.to_be_bytes()),
+        ]
+        .concat();
+        hook_msg(&[
+            nla(NFNLA_HOOK_HOOKNUM, &1u32.to_be_bytes()),
+            nla(NFNLA_HOOK_PRIORITY, &0i32.to_be_bytes()),
+            nla(NFNLA_HOOK_FUNCTION_NAME, b"nft_do_chain_inet\0"),
+            nla(NFNLA_HOOK_CHAIN_INFO | 0x8000, &info),
+        ])
+    }
+
+    #[test]
+    fn nft_chains_keyed_by_family_table_chain() {
+        let a = parse_hook_msg(&nft_chain("hgn", 1, "input"), 2).unwrap();
+        let b = parse_hook_msg(&nft_chain("other", 1, "input"), 2).unwrap();
+        let expected = KernelRef::NftChain {
+            family: "inet".into(),
+            table: "hgn".into(),
+            chain: "input".into(),
+        };
+        assert_eq!(hook_key(&a, "ipv4"), expected);
+        assert_ne!(hook_key(&a, "ipv4"), hook_key(&b, "ipv4"));
+        assert_eq!(a.priority, Some(0));
+    }
+
+    #[test]
+    fn native_hook_keyed_by_function_and_module() {
+        let selinux = hook_msg(&[
+            nla(NFNLA_HOOK_HOOKNUM, &2u32.to_be_bytes()),
+            nla(NFNLA_HOOK_PRIORITY, &(-225i32).to_be_bytes()),
+            nla(NFNLA_HOOK_FUNCTION_NAME, b"selinux_ip_forward\0"),
+        ]);
+        let e = parse_hook_msg(&selinux, 2).unwrap();
+        assert_eq!(e.priority, Some(-225));
+        assert_eq!(
+            hook_key(&e, "ipv4"),
+            KernelRef::Function("selinux_ip_forward".into())
+        );
+
+        let conntrack = hook_msg(&[
+            nla(NFNLA_HOOK_HOOKNUM, &0u32.to_be_bytes()),
+            nla(NFNLA_HOOK_FUNCTION_NAME, b"ipv4_conntrack_in\0"),
+            nla(NFNLA_HOOK_MODULE_NAME, b"nf_conntrack\0"),
+        ]);
+        let e = parse_hook_msg(&conntrack, 2).unwrap();
+        assert_eq!(
+            hook_key(&e, "ipv4"),
+            KernelRef::Function("ipv4_conntrack_in [nf_conntrack]".into())
+        );
     }
 
     #[test]

@@ -286,7 +286,7 @@ def hook_matches(hook: dict, match: dict) -> bool:
     ref = hook["kernel_ref"]
     if "ref_kind" in match and ref["kind"] != match["ref_kind"]:
         return False
-    if "ref_value" in match and str(ref.get("value")) != match["ref_value"]:
+    if "ref_value" in match and ref.get("value") != match["ref_value"]:
         return False
     for key, want in match.get("raw", {}).items():
         if not any(o["raw"].get(key) == want for o in hook["observations"]):
@@ -310,6 +310,9 @@ def hook_problems(hook: dict, expect: dict) -> list[str]:
     for g in expect.get("groups_exclude", []):
         if g in groups:
             probs.append(f"unexpectedly seen by group {g}")
+    for want in expect.get("observations_include", []):
+        if not any(all(o["raw"].get(k) == v for k, v in want.items()) for o in hook["observations"]):
+            probs.append(f"no observation with {want}")
     for s in expect.get("sources_include", []):
         if s not in sources:
             probs.append(f"not seen by {s} (sources: {sorted(sources)})")

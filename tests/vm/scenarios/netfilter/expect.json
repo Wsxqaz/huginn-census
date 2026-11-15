@@ -2,14 +2,30 @@
   "only_distros": ["fedora44"],
   "hooks": [
     {
-      "desc": "nft inet chain on ipv4 local_in",
-      "match": {"class": "netfilter", "raw": {"family": "ipv4", "hook_name": "local_in", "chain_table": "hgn", "chain_name": "input"}},
-      "expect": {"sources_include": ["nfnetlink_hooks"]}
+      "desc": "firewall chain is its own hook on ipv4 and ipv6 local_in",
+      "match": {"class": "netfilter", "ref_kind": "nft_chain", "ref_value": {"family": "inet", "table": "hgn", "chain": "input"}},
+      "expect": {
+        "sources_include": ["nfnetlink_hooks"],
+        "observations_include": [
+          {"family": "ipv4", "hook_name": "local_in", "priority": 0},
+          {"family": "ipv6", "hook_name": "local_in", "priority": 0}
+        ]
+      }
     },
     {
-      "desc": "nft inet chain on ipv6 local_in",
-      "match": {"class": "netfilter", "raw": {"family": "ipv6", "hook_name": "local_in", "chain_table": "hgn", "chain_name": "input"}},
-      "expect": {"sources_include": ["nfnetlink_hooks"]}
+      "desc": "second chain on the same hook is a separate hook",
+      "match": {"class": "netfilter", "ref_kind": "nft_chain", "ref_value": {"family": "inet", "table": "rogue", "chain": "input"}},
+      "expect": {
+        "observations_include": [
+          {"family": "ipv4", "hook_name": "local_in", "priority": -10},
+          {"family": "ipv6", "hook_name": "local_in", "priority": -10}
+        ]
+      }
+    },
+    {
+      "desc": "SELinux forward hook reports its real priority (NF_IP_PRI_SELINUX_FIRST)",
+      "match": {"class": "netfilter", "ref_kind": "function", "ref_value": "selinux_ip_forward"},
+      "expect": {"observations_include": [{"family": "ipv4", "hook_name": "forward", "priority": -225}]}
     }
   ]
 }
