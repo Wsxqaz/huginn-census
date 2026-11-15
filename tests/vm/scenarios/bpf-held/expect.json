@@ -1,0 +1,15 @@
+{
+  "hooks": [
+    {
+      "desc": "held socket filter is seen by all three groups and owned by python",
+      "match": {"class": "bpf_prog", "raw": {"name": "hgn_sockf"}},
+      "expect": {
+        "groups_include": ["A", "B", "C"],
+        "flags_exclude": ["orphan"],
+        "owner_exe_contains": "python3",
+        "owner_package": true,
+        "verdict_in": ["explained"]
+      }
+    }
+  ]
+}

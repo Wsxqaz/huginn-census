@@ -1,0 +1,19 @@
+{
+  "hooks": [
+    {
+      "desc": "bpftrace's fentry program is seen by A, B and C and is Known via the catalog",
+      "match": {"class": "bpf_prog", "owner_exe_contains": "bpftrace"},
+      "expect": {"groups_include": ["A", "B", "C"], "verdict_in": ["known"]}
+    },
+    {
+      "desc": "tracing link with fentry attach type",
+      "match": {"class": "bpf_link", "raw": {"attach_type_name": "trace_fentry"}},
+      "expect": {"groups_include": ["A"]}
+    },
+    {
+      "desc": "trampoline on do_unlinkat in enabled_functions",
+      "match": {"class": "ftrace", "ref_kind": "function", "ref_value": "do_unlinkat"},
+      "expect": {"sources_include": ["tracefs_enabled_functions"]}
+    }
+  ]
+}

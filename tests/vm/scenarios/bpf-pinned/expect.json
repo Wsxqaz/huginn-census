@@ -1,0 +1,14 @@
+{
+  "hooks": [
+    {
+      "desc": "pinned socket filter is orphaned and not firing",
+      "match": {"class": "bpf_prog", "raw": {"name": "hgn_sockf"}},
+      "expect": {
+        "groups_include": ["A", "B"],
+        "groups_exclude": ["C"],
+        "flags_include": ["orphan", "not_firing"],
+        "verdict_in": ["unexplained"]
+      }
+    }
+  ]
+}

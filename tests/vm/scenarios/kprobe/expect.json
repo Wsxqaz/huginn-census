@@ -1,0 +1,9 @@
+{
+  "hooks": [
+    {
+      "desc": "kprobe visible in dynamic_events and kprobes/list",
+      "match": {"class": "kprobe", "ref_kind": "function", "ref_value": "do_unlinkat"},
+      "expect": {"sources_include": ["tracefs_dynamic_events", "tracefs_kprobes_list"]}
+    }
+  ]
+}
