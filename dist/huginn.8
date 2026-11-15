@@ -169,7 +169,14 @@ Inspect a suspicious hook:
 .fi
 .SH NOTES
 huginn never modifies kernel state.  It does not load BPF programs, insert
-probes, or write to any kernel interface.
+probes, load kernel modules, or write to any kernel interface.
+.PP
+Netfilter hooks are listed through the \fBnfnetlink_hook\fR subsystem.
+Querying it makes the kernel auto-load \fBnfnetlink_hook.ko\fR, so huginn
+only queries it when the module is already loaded or built in.  Otherwise the
+check is reported as skipped; run \fBmodprobe nfnetlink_hook\fR first to
+include netfilter hooks.  Kernels built without
+\fBCONFIG_NETFILTER_NETLINK_HOOK\fR cannot report netfilter hooks at all.
 .PP
 huginn requires root because several kernel interfaces (\fBtracefs\fR,
 \fB/proc/*/fdinfo\fR for other processes, \fBBPF_PROG_GET_NEXT_ID\fR on

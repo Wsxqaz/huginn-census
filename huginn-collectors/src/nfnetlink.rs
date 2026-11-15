@@ -5,9 +5,15 @@
 //! function name, module name, priority, and BPF prog id when applicable.
 //!
 //! Requires CAP_NET_ADMIN; degrades to `Skipped` without it.
+//!
+//! Querying the subsystem makes the kernel auto-load `nfnetlink_hook.ko` when it
+//! is built as a module, so the collector only runs if the module is already
+//! loaded or built in. huginn never loads kernel modules.
 
+use std::fs;
 use std::io;
 use std::os::unix::io::RawFd;
+use std::path::Path;
 
 use huginn_core::{CollectError, Collector, HookClass, KernelRef, Observed, SourceGroup};
 use serde_json::json;
@@ -325,6 +331,42 @@ fn hooknum_name(family_name: &str, hooknum: u32) -> String {
         .unwrap_or_else(|| hooknum.to_string())
 }
 
+// ── availability ──────────────────────────────────────────────────────────
+
+#[derive(Debug, PartialEq)]
+enum Subsystem {
+    Present,
+    NotLoaded,
+    NotBuilt,
+}
+
+fn hook_subsystem() -> Subsystem {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let dir = format!("/lib/modules/{}", release.trim());
+    subsystem_state(
+        Path::new("/sys/module/nfnetlink_hook").exists(),
+        fs::read_to_string(format!("{dir}/modules.builtin"))
+            .ok()
+            .as_deref(),
+        fs::read_to_string(format!("{dir}/modules.dep"))
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Present only when the kernel can answer without loading anything. With no module
+/// index to consult, assume it is merely not loaded rather than claim it is absent.
+fn subsystem_state(loaded: bool, builtin: Option<&str>, dep: Option<&str>) -> Subsystem {
+    let lists = |idx: &str| idx.lines().any(|l| l.contains("/nfnetlink_hook.ko"));
+    if loaded || builtin.is_some_and(lists) {
+        return Subsystem::Present;
+    }
+    match (builtin, dep) {
+        (Some(_), Some(dep)) if !lists(dep) => Subsystem::NotBuilt,
+        _ => Subsystem::NotLoaded,
+    }
+}
+
 // ── Collector impl ────────────────────────────────────────────────────────
 
 impl Collector for NfnetlinkHooks {
@@ -339,6 +381,24 @@ impl Collector for NfnetlinkHooks {
     }
 
     fn collect_with_gaps(&self) -> Result<(Vec<Observed>, Vec<String>), CollectError> {
+        match hook_subsystem() {
+            Subsystem::Present => {}
+            Subsystem::NotLoaded => {
+                return Err(CollectError::Skipped(
+                    "nfnetlink_hooks: nfnetlink_hook module not loaded and huginn does not \
+                     load modules (run `modprobe nfnetlink_hook` to include netfilter hooks)"
+                        .into(),
+                ));
+            }
+            Subsystem::NotBuilt => {
+                return Err(CollectError::Skipped(
+                    "nfnetlink_hooks: kernel has no nfnetlink hook subsystem \
+                     (CONFIG_NETFILTER_NETLINK_HOOK not built)"
+                        .into(),
+                ));
+            }
+        }
+
         let fd = match nl_open() {
             Ok(f) => f,
             Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
@@ -441,14 +501,6 @@ impl Collector for NfnetlinkHooks {
 
         unsafe { libc::close(fd) };
         if answered == 0 {
-            // nfnetlink answers EINVAL for a subsystem it cannot find or auto-load.
-            if !gaps.is_empty() && gaps.iter().all(|g| g.ends_with("(os error 22)")) {
-                return Err(CollectError::Skipped(
-                    "nfnetlink_hooks: kernel has no nfnetlink hook subsystem \
-                     (CONFIG_NETFILTER_NETLINK_HOOK not built)"
-                        .into(),
-                ));
-            }
             return Err(CollectError::Skipped(format!(
                 "nfnetlink_hooks: every query failed: {}",
                 gaps.join("; ")
@@ -486,6 +538,30 @@ mod tests {
         assert_eq!(hooknum_name("ipv4", 2), "forward");
         assert_eq!(hooknum_name("arp", 1), "out");
         assert_eq!(hooknum_name("bridge", 99), "99");
+    }
+
+    #[test]
+    fn subsystem_detection() {
+        let dep =
+            "kernel/net/netfilter/nfnetlink_hook.ko.xz: kernel/net/netfilter/nfnetlink.ko.xz\n";
+        let builtin = "kernel/net/netfilter/nfnetlink_hook.ko\n";
+        assert_eq!(
+            subsystem_state(true, Some(""), Some("")),
+            Subsystem::Present
+        );
+        assert_eq!(
+            subsystem_state(false, Some(builtin), Some("")),
+            Subsystem::Present
+        );
+        assert_eq!(
+            subsystem_state(false, Some(""), Some(dep)),
+            Subsystem::NotLoaded
+        );
+        assert_eq!(
+            subsystem_state(false, Some(""), Some("")),
+            Subsystem::NotBuilt
+        );
+        assert_eq!(subsystem_state(false, None, None), Subsystem::NotLoaded);
     }
 
     #[test]
