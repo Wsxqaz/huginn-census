@@ -1,0 +1,127 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// What kind of kernel hook this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookClass {
+    BpfProg,
+    BpfLink,
+    KernelModule,
+    Ftrace,
+    Livepatch,
+    Kprobe,
+    Uprobe,
+    Netfilter,
+    BpfLsm,
+    Audit,
+    Fanotify,
+}
+
+/// The kernel structure a source reads. Sources in the same group share one point of
+/// failure, so they count as one source when deciding whether views agree.
+/// See PLAN.md, "Source independence".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SourceGroup {
+    /// `prog_idr` / `link_idr`: GET_NEXT_ID, iter/bpf_prog, bpftool.
+    A,
+    /// `bpf_kallsyms` list: /proc/kallsyms `[bpf]` symbols, iter/ksym.
+    B,
+    /// Per-process fd tables: /proc/*/fdinfo, bpffs pins.
+    C,
+    /// Load-time events: BPF LSM ledger, PERF_RECORD_BPF_EVENT.
+    D,
+    /// Attach sites: enabled_functions direct calls, trampoline images.
+    E,
+    /// Sources for non-BPF hook classes that have no cross-check yet.
+    Other,
+}
+
+/// Identity of the kernel object a hook refers to. Observations of the same object
+/// from different sources are merged on this key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum KernelRef {
+    /// BPF program, keyed by its 8-byte tag (hex). The tag is the one key visible in
+    /// groups A, B and C; IDs are not visible in B.
+    ///
+    /// The tag identifies the program's code, not one loaded instance: identical programs
+    /// (e.g. systemd's per-cgroup filters) share a tag, so one hook can stand for several
+    /// instances, one observation each. Cross-source checks must compare instance counts
+    /// per group, not just presence.
+    BpfProgTag(String),
+    BpfLinkId(u32),
+    Module(String),
+    FtraceIp(u64),
+    Other(String),
+}
+
+/// One source's sighting of a kernel object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Observation {
+    pub source: String,
+    pub group: SourceGroup,
+    /// Source-specific detail, kept verbatim for `explain`.
+    pub raw: serde_json::Value,
+}
+
+/// Who holds or loaded a hook.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Owner {
+    pub pids: Vec<u32>,
+    pub exe: Option<String>,
+    pub exe_sha256: Option<String>,
+    pub package: Option<String>,
+    pub vendor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Matches a catalog entry.
+    Known,
+    /// Owned by an installed package, but no catalog entry.
+    Explained,
+    /// No living owner, or an owner that is not from any package.
+    Unexplained,
+    /// Seen by some independent sources but not others. Overrides every other verdict.
+    Inconsistent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "flag", content = "detail", rename_all = "snake_case")]
+pub enum Flag {
+    RiskyHelper(String),
+    HidingTarget(String),
+    UnsignedModule,
+    OutOfTree,
+    Orphan,
+    DeletedExe,
+    MemfdExe,
+    NotFiring,
+}
+
+/// A kernel hook with every observation of it and the conclusions drawn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hook {
+    pub id: String,
+    pub class: HookClass,
+    pub kernel_ref: KernelRef,
+    pub attach_point: Option<String>,
+    pub observations: Vec<Observation>,
+    pub owner: Option<Owner>,
+    pub props: BTreeMap<String, serde_json::Value>,
+    pub verdict: Verdict,
+    pub flags: Vec<Flag>,
+}
+
+impl Hook {
+    /// Distinct source groups that saw this hook.
+    pub fn groups(&self) -> Vec<SourceGroup> {
+        let mut groups: Vec<_> = self.observations.iter().map(|o| o.group).collect();
+        groups.sort();
+        groups.dedup();
+        groups
+    }
+}

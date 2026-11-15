@@ -1,0 +1,13 @@
+//! Core of the huginn kernel hook census: the data model, the collector interface and
+//! the scan engine that merges observations from independent sources into hooks.
+
+pub mod collector;
+pub mod host;
+pub mod model;
+pub mod report;
+pub mod scan;
+
+pub use collector::{CollectError, Collector, Observed};
+pub use model::{Flag, Hook, HookClass, KernelRef, Observation, Owner, SourceGroup, Verdict};
+pub use report::{HostInfo, Report, SCHEMA_VERSION, SkippedCheck};
+pub use scan::scan;

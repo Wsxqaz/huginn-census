@@ -1,0 +1,171 @@
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::collector::{CollectError, Collector};
+use crate::model::{Hook, HookClass, KernelRef, Observation, Verdict};
+use crate::report::{HostInfo, Report, SCHEMA_VERSION, SkippedCheck};
+
+/// Run every collector and merge their observations into hooks keyed by
+/// (class, kernel object). Ownership and verdicts beyond the default are later stages.
+pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
+    let scanned_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut hooks: BTreeMap<(HookClass, KernelRef), Hook> = BTreeMap::new();
+    let mut skipped = Vec::new();
+
+    for collector in collectors {
+        let observed = match collector.collect() {
+            Ok(observed) => observed,
+            Err(e) => {
+                let reason = match e {
+                    CollectError::Skipped(reason) => reason,
+                    CollectError::Failed(err) => format!("failed: {err}"),
+                };
+                skipped.push(SkippedCheck {
+                    collector: collector.name().to_string(),
+                    reason,
+                });
+                continue;
+            }
+        };
+
+        for o in observed {
+            let hook = hooks
+                .entry((o.class, o.kernel_ref.clone()))
+                .or_insert_with(|| Hook {
+                    id: String::new(),
+                    class: o.class,
+                    kernel_ref: o.kernel_ref.clone(),
+                    attach_point: None,
+                    observations: Vec::new(),
+                    owner: None,
+                    props: BTreeMap::new(),
+                    verdict: Verdict::Unexplained,
+                    flags: Vec::new(),
+                });
+            if hook.attach_point.is_none() {
+                hook.attach_point = o.attach_point;
+            }
+            hook.observations.push(Observation {
+                source: collector.name().to_string(),
+                group: collector.group(),
+                raw: o.raw,
+            });
+        }
+    }
+
+    // Ids are positional within one report; `diff` will match on kernel_ref instead.
+    let hooks = hooks
+        .into_values()
+        .enumerate()
+        .map(|(i, mut h)| {
+            h.id = format!("h{i}");
+            h
+        })
+        .collect();
+
+    Report {
+        schema_version: SCHEMA_VERSION,
+        huginn_version: env!("CARGO_PKG_VERSION").to_string(),
+        scanned_at,
+        host,
+        hooks,
+        skipped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collector::Observed;
+    use crate::model::SourceGroup;
+
+    struct Fixed {
+        name: &'static str,
+        group: SourceGroup,
+        result: fn() -> Result<Vec<Observed>, CollectError>,
+    }
+
+    impl Collector for Fixed {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn group(&self) -> SourceGroup {
+            self.group
+        }
+        fn collect(&self) -> Result<Vec<Observed>, CollectError> {
+            (self.result)()
+        }
+    }
+
+    fn prog(tag: &str) -> Observed {
+        Observed {
+            class: HookClass::BpfProg,
+            kernel_ref: KernelRef::BpfProgTag(tag.to_string()),
+            attach_point: None,
+            raw: serde_json::json!({ "tag": tag }),
+        }
+    }
+
+    #[test]
+    fn empty_scan_is_valid_json() {
+        let report = scan(&[], HostInfo::default());
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["schema_version"], SCHEMA_VERSION);
+        assert_eq!(json["hooks"], serde_json::json!([]));
+        assert_eq!(json["skipped"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn same_object_from_two_groups_merges_into_one_hook() {
+        let collectors: Vec<Box<dyn Collector>> = vec![
+            Box::new(Fixed {
+                name: "id_walk",
+                group: SourceGroup::A,
+                result: || Ok(vec![prog("aa"), prog("bb")]),
+            }),
+            Box::new(Fixed {
+                name: "kallsyms",
+                group: SourceGroup::B,
+                result: || Ok(vec![prog("aa")]),
+            }),
+        ];
+        let report = scan(&collectors, HostInfo::default());
+
+        assert_eq!(report.hooks.len(), 2);
+        let aa = report
+            .hooks
+            .iter()
+            .find(|h| h.kernel_ref == KernelRef::BpfProgTag("aa".into()))
+            .unwrap();
+        assert_eq!(aa.groups(), vec![SourceGroup::A, SourceGroup::B]);
+        let bb = report
+            .hooks
+            .iter()
+            .find(|h| h.kernel_ref == KernelRef::BpfProgTag("bb".into()))
+            .unwrap();
+        assert_eq!(bb.groups(), vec![SourceGroup::A]);
+    }
+
+    #[test]
+    fn failing_collector_is_reported_as_skipped() {
+        let collectors: Vec<Box<dyn Collector>> = vec![Box::new(Fixed {
+            name: "tracefs",
+            group: SourceGroup::E,
+            result: || Err(CollectError::Skipped("tracefs not mounted".into())),
+        })];
+        let report = scan(&collectors, HostInfo::default());
+
+        assert!(report.hooks.is_empty());
+        assert_eq!(
+            report.skipped,
+            vec![SkippedCheck {
+                collector: "tracefs".into(),
+                reason: "tracefs not mounted".into()
+            }]
+        );
+    }
+}

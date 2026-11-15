@@ -1,0 +1,18 @@
+[package]
+name = "huginn-cli"
+description = "Command-line interface for the huginn kernel hook census"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "huginn"
+path = "src/main.rs"
+
+[dependencies]
+huginn-core.workspace = true
+huginn-collectors.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true

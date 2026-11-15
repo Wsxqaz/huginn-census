@@ -1,0 +1,10 @@
+[package]
+name = "huginn-collectors"
+description = "User-space collectors for the huginn kernel hook census"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+huginn-core.workspace = true
