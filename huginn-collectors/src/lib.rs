@@ -4,8 +4,10 @@
 use huginn_core::Collector;
 
 pub mod bpf;
+pub mod fanotify;
 pub mod livepatch;
 pub mod modules;
+pub mod nfnetlink;
 
 /// Every collector, in the order they run.
 pub fn all() -> Vec<Box<dyn Collector>> {
@@ -14,5 +16,7 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(livepatch::SysLivepatch),
         Box::new(bpf::prog_idr::BpfProgIdr),
         Box::new(bpf::link_idr::BpfLinkIdr),
+        Box::new(fanotify::ProcFanotify),
+        Box::new(nfnetlink::NfnetlinkHooks),
     ]
 }

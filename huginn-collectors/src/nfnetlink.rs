@@ -1,0 +1,483 @@
+//! Netfilter hook table via NFNL_SUBSYS_HOOK (net/netfilter/nfnetlink_hook.c).
+//!
+//! Sends NFNL_MSG_HOOK_GET for each (family, hooknum) pair and parses the
+//! dump response.  Returns one `Observed` per registered hook entry with the
+//! function name, module name, priority, and BPF prog id when applicable.
+//!
+//! Requires CAP_NET_ADMIN; degrades to `Skipped` without it.
+
+use std::io;
+use std::os::unix::io::RawFd;
+
+use huginn_core::{CollectError, Collector, HookClass, KernelRef, Observed, SourceGroup};
+use serde_json::json;
+
+pub struct NfnetlinkHooks;
+
+// ── constants ──────────────────────────────────────────────────────────────
+
+const AF_NETLINK: libc::c_int = 16;
+const NETLINK_NETFILTER: libc::c_int = 12;
+const NFNL_SUBSYS_HOOK: u16 = 12;
+const NFNL_MSG_HOOK_GET: u16 = 0;
+const NFNETLINK_V0: u8 = 0;
+
+// netlink message flags
+const NLM_F_REQUEST: u16 = 0x0001;
+const NLM_F_DUMP: u16 = 0x0300; // NLM_F_ROOT | NLM_F_MATCH
+const NLMSG_DONE: u16 = 3;
+const NLMSG_ERROR: u16 = 2;
+
+// nfnetlink hook attributes (nfnetlink_hook.h)
+const NFNLA_HOOK_HOOKNUM: u16 = 1;
+const NFNLA_HOOK_PRIORITY: u16 = 2;
+// const NFNLA_HOOK_DEV: u16 = 3; // not used (skipping NETDEV family)
+const NFNLA_HOOK_FUNCTION_NAME: u16 = 4;
+const NFNLA_HOOK_MODULE_NAME: u16 = 5;
+const NFNLA_HOOK_CHAIN_INFO: u16 = 6;
+
+const NFNLA_HOOK_INFO_DESC: u16 = 1;
+const NFNLA_HOOK_INFO_TYPE: u16 = 2;
+
+const NFNL_HOOK_TYPE_BPF: u32 = 2;
+
+const NFNLA_HOOK_BPF_ID: u16 = 1;
+
+// NFPROTO families and their hook counts
+const FAMILIES: &[(u8, &str, u32)] = &[
+    (2, "ipv4", 5),   // NFPROTO_IPV4,   NF_INET_* 0..4
+    (10, "ipv6", 5),  // NFPROTO_IPV6
+    (3, "arp", 3),    // NFPROTO_ARP,    NF_ARP_* 0..2
+    (7, "bridge", 5), // NFPROTO_BRIDGE
+];
+
+const NF_INET_HOOK_NAMES: &[&str] = &[
+    "pre_routing",
+    "local_in",
+    "forward",
+    "local_out",
+    "post_routing",
+];
+const NF_ARP_HOOK_NAMES: &[&str] = &["in", "out", "forward"];
+
+// ── raw netlink helpers ───────────────────────────────────────────────────
+
+// Wire sizes (from kernel headers, all repr(C) aligned structs):
+//   nlmsghdr:  u32 len, u16 type, u16 flags, u32 seq, u32 pid  → 16 bytes
+//   nfgenmsg:  u8 family, u8 version, u16 res_id               →  4 bytes
+//   nlattr:    u16 nla_len, u16 nla_type                        →  4 bytes
+const NLMSG_HDRLEN: usize = 16;
+const NFGENMSG_LEN: usize = 4;
+const NLA_HDRLEN: usize = 4;
+
+fn nl_align(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+/// Build a NFNL_MSG_HOOK_GET NLM_F_DUMP request for (family, hooknum).
+fn build_hook_get(family: u8, hooknum: u32, seq: u32) -> Vec<u8> {
+    // NLA: NFNLA_HOOK_HOOKNUM = BE32
+    let hooknum_be = hooknum.to_be();
+    let nla_payload = hooknum_be.to_ne_bytes(); // already BE
+    let nla_len = (NLA_HDRLEN + nla_payload.len()) as u16;
+    let nla_padded = nl_align(nla_payload.len());
+
+    let msg_len = NLMSG_HDRLEN + NFGENMSG_LEN + NLA_HDRLEN + nla_padded;
+    let msg_type = (NFNL_SUBSYS_HOOK << 8) | NFNL_MSG_HOOK_GET;
+
+    let mut buf = vec![0u8; msg_len];
+    // nlmsghdr
+    buf[0..4].copy_from_slice(&(msg_len as u32).to_ne_bytes());
+    buf[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+    buf[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+    buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+    buf[12..16].copy_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid = 0 → kernel
+    // nfgenmsg
+    buf[NLMSG_HDRLEN] = family;
+    buf[NLMSG_HDRLEN + 1] = NFNETLINK_V0;
+    buf[NLMSG_HDRLEN + 2] = 0; // res_id hi
+    buf[NLMSG_HDRLEN + 3] = 0; // res_id lo
+    // nla
+    let nla_off = NLMSG_HDRLEN + NFGENMSG_LEN;
+    buf[nla_off..nla_off + 2].copy_from_slice(&nla_len.to_ne_bytes());
+    buf[nla_off + 2..nla_off + 4].copy_from_slice(&NFNLA_HOOK_HOOKNUM.to_ne_bytes());
+    buf[nla_off + 4..nla_off + 4 + nla_payload.len()].copy_from_slice(&nla_payload);
+    buf
+}
+
+/// Open a NETLINK_NETFILTER socket, return fd.
+fn nl_open() -> io::Result<RawFd> {
+    let fd = unsafe {
+        libc::socket(
+            AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            NETLINK_NETFILTER,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // bind to pid 0 (kernel chooses)
+    let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    sa.nl_family = AF_NETLINK as u16;
+    let r = unsafe {
+        libc::bind(
+            fd,
+            &sa as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_nl>() as u32,
+        )
+    };
+    if r < 0 {
+        unsafe { libc::close(fd) };
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+fn nl_send(fd: RawFd, msg: &[u8]) -> io::Result<()> {
+    let r = unsafe { libc::send(fd, msg.as_ptr() as *const _, msg.len(), 0) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Receive all netlink messages for `seq` until NLMSG_DONE.
+/// Returns raw message bytes of every non-DONE, non-ERROR message.
+fn nl_recv_dump(fd: RawFd, seq: u32) -> io::Result<Vec<Vec<u8>>> {
+    let mut all = Vec::new();
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        while off + NLMSG_HDRLEN <= n {
+            let len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let typ = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
+            if len < NLMSG_HDRLEN || off + len > n {
+                break;
+            }
+            let msg_seq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
+            if msg_seq == seq {
+                match typ {
+                    NLMSG_DONE => return Ok(all),
+                    NLMSG_ERROR => {
+                        // errno is at bytes [NLMSG_HDRLEN..NLMSG_HDRLEN+4]
+                        let errno = if off + NLMSG_HDRLEN + 4 <= n {
+                            i32::from_ne_bytes(
+                                buf[off + NLMSG_HDRLEN..off + NLMSG_HDRLEN + 4]
+                                    .try_into()
+                                    .unwrap(),
+                            )
+                        } else {
+                            -1
+                        };
+                        // ENOENT = no entries for this (family, hook) — not an error.
+                        if errno == -(libc::ENOENT) {
+                            return Ok(all);
+                        }
+                        return Err(io::Error::from_raw_os_error(-errno));
+                    }
+                    _ => {
+                        all.push(buf[off..off + len].to_vec());
+                    }
+                }
+            }
+            off += nl_align(len);
+        }
+    }
+}
+
+// ── NLA parser ────────────────────────────────────────────────────────────
+
+struct NlaIter<'a> {
+    buf: &'a [u8],
+    off: usize,
+}
+
+impl<'a> NlaIter<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, off: 0 }
+    }
+}
+
+impl<'a> Iterator for NlaIter<'a> {
+    type Item = (u16, &'a [u8]); // (nla_type, value bytes)
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.off + NLA_HDRLEN > self.buf.len() {
+            return None;
+        }
+        let nla_len =
+            u16::from_ne_bytes(self.buf[self.off..self.off + 2].try_into().unwrap()) as usize;
+        let nla_type = u16::from_ne_bytes(self.buf[self.off + 2..self.off + 4].try_into().unwrap());
+        if nla_len < NLA_HDRLEN || self.off + nla_len > self.buf.len() {
+            return None;
+        }
+        let value = &self.buf[self.off + NLA_HDRLEN..self.off + nla_len];
+        self.off += nl_align(nla_len);
+        Some((nla_type & 0x1FFF, value)) // mask off NLA_F_NESTED etc.
+    }
+}
+
+fn nla_str(value: &[u8]) -> String {
+    // NUL-terminated string
+    let end = value.iter().position(|&b| b == 0).unwrap_or(value.len());
+    String::from_utf8_lossy(&value[..end]).into_owned()
+}
+
+fn nla_be32(value: &[u8]) -> Option<u32> {
+    if value.len() >= 4 {
+        Some(u32::from_be_bytes(value[..4].try_into().unwrap()))
+    } else {
+        None
+    }
+}
+
+fn nla_u32(value: &[u8]) -> Option<u32> {
+    if value.len() >= 4 {
+        Some(u32::from_ne_bytes(value[..4].try_into().unwrap()))
+    } else {
+        None
+    }
+}
+
+// ── parse one HOOK_GET response message ──────────────────────────────────
+
+#[derive(Default)]
+struct HookEntry {
+    hooknum: Option<u32>,
+    priority: Option<i32>,
+    function_name: Option<String>,
+    module_name: Option<String>,
+    bpf_prog_id: Option<u32>,
+    chain_type: Option<u32>,
+    chain_table: Option<String>,
+    chain_name: Option<String>,
+}
+
+fn parse_hook_msg(msg: &[u8], _family: u8) -> Option<HookEntry> {
+    // Skip nlmsghdr + nfgenmsg
+    let payload_off = NLMSG_HDRLEN + NFGENMSG_LEN;
+    if msg.len() < payload_off {
+        return None;
+    }
+
+    let mut entry = HookEntry::default();
+    for (typ, val) in NlaIter::new(&msg[payload_off..]) {
+        match typ {
+            NFNLA_HOOK_HOOKNUM => entry.hooknum = nla_be32(val),
+            NFNLA_HOOK_PRIORITY => entry.priority = nla_u32(val).map(|v| v as i32),
+            NFNLA_HOOK_FUNCTION_NAME => entry.function_name = Some(nla_str(val)),
+            NFNLA_HOOK_MODULE_NAME => entry.module_name = Some(nla_str(val)),
+            NFNLA_HOOK_CHAIN_INFO => {
+                // Nested: NFNLA_HOOK_INFO_TYPE + NFNLA_HOOK_INFO_DESC
+                let mut info_type: Option<u32> = None;
+                let mut desc_bytes: Option<&[u8]> = None;
+                for (ityp, ival) in NlaIter::new(val) {
+                    match ityp {
+                        NFNLA_HOOK_INFO_TYPE => info_type = nla_be32(ival),
+                        NFNLA_HOOK_INFO_DESC => desc_bytes = Some(ival),
+                        _ => {}
+                    }
+                }
+                entry.chain_type = info_type;
+                if let (Some(NFNL_HOOK_TYPE_BPF), Some(desc)) = (info_type, desc_bytes) {
+                    // desc contains NFNLA_HOOK_BPF_ID
+                    for (dtyp, dval) in NlaIter::new(desc) {
+                        if dtyp == NFNLA_HOOK_BPF_ID {
+                            entry.bpf_prog_id = nla_be32(dval);
+                        }
+                    }
+                } else if let Some(desc) = desc_bytes {
+                    // nftables: NFNLA_CHAIN_TABLE + NFNLA_CHAIN_NAME
+                    for (dtyp, dval) in NlaIter::new(desc) {
+                        match dtyp {
+                            1 => entry.chain_table = Some(nla_str(dval)), // NFNLA_CHAIN_TABLE
+                            3 => entry.chain_name = Some(nla_str(dval)),  // NFNLA_CHAIN_NAME
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if entry.function_name.is_some() || entry.hooknum.is_some() {
+        Some(entry)
+    } else {
+        None
+    }
+}
+
+fn hooknum_name(family_name: &str, hooknum: u32) -> String {
+    let names = if family_name == "arp" {
+        NF_ARP_HOOK_NAMES
+    } else {
+        NF_INET_HOOK_NAMES
+    };
+    names
+        .get(hooknum as usize)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| hooknum.to_string())
+}
+
+// ── Collector impl ────────────────────────────────────────────────────────
+
+impl Collector for NfnetlinkHooks {
+    fn name(&self) -> &'static str {
+        "nfnetlink_hooks"
+    }
+    fn group(&self) -> SourceGroup {
+        SourceGroup::Other
+    }
+    fn collect(&self) -> Result<Vec<Observed>, CollectError> {
+        let fd = match nl_open() {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                return Err(CollectError::Skipped(
+                    "nfnetlink_hooks: EPERM (need CAP_NET_ADMIN)".into(),
+                ));
+            }
+            Err(e) => return Err(CollectError::Failed(e)),
+        };
+
+        let mut out = Vec::new();
+        let mut seq: u32 = 1;
+
+        for &(family, family_name, hook_count) in FAMILIES {
+            for hooknum in 0..hook_count {
+                let msg = build_hook_get(family, hooknum, seq);
+                if let Err(e) = nl_send(fd, &msg) {
+                    unsafe { libc::close(fd) };
+                    return Err(CollectError::Skipped(format!(
+                        "nfnetlink_hooks: send errno {}",
+                        e.raw_os_error().unwrap_or(-1)
+                    )));
+                }
+
+                let msgs = match nl_recv_dump(fd, seq) {
+                    Ok(m) => m,
+                    Err(e)
+                        if e.raw_os_error() == Some(libc::EPERM)
+                            || e.raw_os_error() == Some(libc::EACCES) =>
+                    {
+                        unsafe { libc::close(fd) };
+                        return Err(CollectError::Skipped(
+                            "nfnetlink_hooks: EPERM on recv (need CAP_NET_ADMIN)".into(),
+                        ));
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                        // CONFIG_NETFILTER not compiled in
+                        unsafe { libc::close(fd) };
+                        return Err(CollectError::Skipped(
+                            "nfnetlink_hooks: EOPNOTSUPP (kernel lacks CONFIG_NETFILTER)".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        // Unexpected error — abort the whole collector.
+                        unsafe { libc::close(fd) };
+                        return Err(CollectError::Skipped(format!(
+                            "nfnetlink_hooks: recv errno {}",
+                            e.raw_os_error().unwrap_or(-1)
+                        )));
+                    }
+                };
+                seq += 1;
+
+                for raw_msg in &msgs {
+                    let Some(entry) = parse_hook_msg(raw_msg, family) else {
+                        continue;
+                    };
+                    let hook_name = entry
+                        .hooknum
+                        .map(|n| hooknum_name(family_name, n))
+                        .unwrap_or_else(|| hooknum.to_string());
+                    let attach_point = format!("{family_name}/{hook_name}");
+
+                    // If this is a BPF netfilter link, its kernel_ref is the prog id;
+                    // otherwise use the function name as the ref.
+                    let (class, kernel_ref) = if entry.bpf_prog_id.is_some() {
+                        // We don't have the tag here — the scan engine will
+                        // cross-reference by bpf_prog_id via prog_idr observations.
+                        (
+                            HookClass::Netfilter,
+                            KernelRef::Other(format!("nf_bpf:{}", entry.bpf_prog_id.unwrap())),
+                        )
+                    } else {
+                        (
+                            HookClass::Netfilter,
+                            KernelRef::Function(entry.function_name.clone().unwrap_or_default()),
+                        )
+                    };
+
+                    out.push(Observed {
+                        class,
+                        kernel_ref,
+                        attach_point: Some(attach_point.clone()),
+                        raw: json!({
+                            "family":          family_name,
+                            "hooknum":         hooknum,
+                            "hook_name":       hook_name,
+                            "priority":        entry.priority,
+                            "function_name":   entry.function_name,
+                            "module_name":     entry.module_name,
+                            "chain_type":      entry.chain_type,
+                            "chain_table":     entry.chain_table,
+                            "chain_name":      entry.chain_name,
+                            "bpf_prog_id":     entry.bpf_prog_id,
+                        }),
+                    });
+                }
+            }
+        }
+
+        unsafe { libc::close(fd) };
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_get_message_length() {
+        // nlmsg_len should equal NLMSG_HDRLEN + NFGENMSG_LEN + NLA_HDRLEN + 4
+        let msg = build_hook_get(2, 0, 1);
+        let expected = NLMSG_HDRLEN + NFGENMSG_LEN + NLA_HDRLEN + 4;
+        assert_eq!(msg.len(), expected);
+        // nlmsg_len field
+        let len = u32::from_ne_bytes(msg[0..4].try_into().unwrap()) as usize;
+        assert_eq!(len, expected);
+        // family byte
+        assert_eq!(msg[NLMSG_HDRLEN], 2u8);
+        // hooknum NLA (hooknum=0 → big-endian 0x00000000)
+        assert_eq!(
+            &msg[NLMSG_HDRLEN + NFGENMSG_LEN + NLA_HDRLEN..],
+            &[0u8, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn hooknum_names() {
+        assert_eq!(hooknum_name("ipv4", 0), "pre_routing");
+        assert_eq!(hooknum_name("ipv4", 2), "forward");
+        assert_eq!(hooknum_name("arp", 1), "out");
+        assert_eq!(hooknum_name("bridge", 99), "99");
+    }
+
+    #[test]
+    fn collects_or_skips() {
+        // As non-root: socket may open but EPERM on send/recv → Skipped.
+        // As root: socket opens and we iterate hooks.
+        match NfnetlinkHooks.collect() {
+            Ok(_) => {}
+            Err(CollectError::Skipped(_)) => {}
+            Err(CollectError::Failed(e)) => panic!("unexpected Failed: {e}"),
+        }
+    }
+}
