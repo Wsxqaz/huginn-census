@@ -16,11 +16,17 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
+use std::sync::Mutex;
 
 use huginn_core::{CollectError, Collector, HookClass, KernelRef, Observed, SourceGroup};
 use serde_json::json;
 
 pub struct NfnetlinkHooks;
+
+/// Namespaces the last collect queried successfully. The memory walk sees every
+/// namespace, including ones no process or mount reaches; it uses this to mark
+/// which of its sightings the two views can be compared on.
+pub(crate) static QUERIED_NETNS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
 // ── constants ──────────────────────────────────────────────────────────────
 
@@ -260,7 +266,7 @@ fn nla_family(value: &[u8]) -> Option<u32> {
 }
 
 /// Table family as nft spells it (`nft list chain inet t c`).
-fn nft_family_name(nfproto: u32) -> String {
+pub(crate) fn nft_family_name(nfproto: u32) -> String {
     match nfproto {
         1 => "inet".into(),
         2 => "ip".into(),
@@ -368,7 +374,7 @@ fn parse_hook_msg(msg: &[u8], _family: u8) -> Option<HookEntry> {
     }
 }
 
-fn hooknum_name(family_name: &str, hooknum: u32) -> String {
+pub(crate) fn hooknum_name(family_name: &str, hooknum: u32) -> String {
     let names = if family_name == "arp" {
         NF_ARP_HOOK_NAMES
     } else {
@@ -459,6 +465,7 @@ impl Collector for NfnetlinkHooks {
         let mut out = Vec::new();
         let mut gaps = Vec::new();
         let mut answered = false;
+        let mut queried = HashSet::new();
         for ns in &namespaces {
             let label = format!("netns {} ({})", ns.ino, ns.source);
             // setns() moves only the calling thread, so each namespace gets its own thread
@@ -479,6 +486,9 @@ impl Collector for NfnetlinkHooks {
             match dump {
                 Ok(d) => {
                     answered |= d.answered > 0;
+                    if d.gaps.is_empty() {
+                        queried.insert(ns.ino);
+                    }
                     gaps.extend(d.gaps.into_iter().map(|g| format!("{label}: {g}")));
                     let is_host = Some(ns.ino) == host;
                     out.extend(d.entries.into_iter().map(|e| e.observe(ns, is_host)));
@@ -496,6 +506,7 @@ impl Collector for NfnetlinkHooks {
                 gaps.join("; ")
             )));
         }
+        *QUERIED_NETNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(queried);
         Ok((out, gaps))
     }
 }

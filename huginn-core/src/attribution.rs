@@ -151,7 +151,7 @@ pub fn build_owner(pids: &[u32]) -> Owner {
 /// Attribute ownership and assign preliminary verdict and flags for one hook.
 /// Called from `scan::scan` after the merge pass.
 pub fn attribute_hook(hook: &mut Hook) {
-    if hook.class == HookClass::Ftrace && attribute_ftrace_callbacks(hook) {
+    if attribute_code_modules(hook) {
         return;
     }
     match hook.class {
@@ -231,20 +231,31 @@ fn attribute_module(hook: &mut Hook) {
     hook.owner = Some(owner);
 }
 
-/// An ftrace hook whose callback lives in a loadable module belongs to that
-/// module. Callbacks in the core kernel (kprobe, BPF, livepatch dispatchers) and
-/// in generated code say nothing about the owner, so they are left alone.
-/// Returns false if no callback is in a module.
-fn attribute_ftrace_callbacks(hook: &mut Hook) -> bool {
+/// An ftrace callback or netfilter hook function that lives in a loadable module
+/// belongs to that module. Code in the core kernel (kprobe, BPF, livepatch
+/// dispatchers) and generated code say nothing about the owner, so they are left
+/// alone, as are nft chains and BPF programs, whose rules come from elsewhere.
+/// Returns false if no such code is in a module.
+fn attribute_code_modules(hook: &mut Hook) -> bool {
     const GENERATED: &[&str] = &["bpf", "__builtin__ftrace", "__builtin__kprobes"];
-    let mut modules: Vec<String> = hook
-        .observations
-        .iter()
-        .filter(|o| o.source == "kmem_ftrace_ops")
-        .filter_map(|o| o.raw["callback_ref"]["module"].as_str())
-        .filter(|m| !GENERATED.contains(m))
-        .map(str::to_string)
-        .collect();
+    let from = |source: &str, field: &str| -> Vec<String> {
+        hook.observations
+            .iter()
+            .filter(|o| o.source == source)
+            .filter_map(|o| o.raw.pointer(field).and_then(|m| m.as_str()))
+            .map(str::to_string)
+            .collect()
+    };
+    let mut modules = match (&hook.class, &hook.kernel_ref) {
+        (HookClass::Ftrace, _) => from("kmem_ftrace_ops", "/callback_ref/module"),
+        (HookClass::Netfilter, KernelRef::Function(_)) => {
+            let mut m = from("kmem_nf_hooks", "/hook_ref/module");
+            m.extend(from("nfnetlink_hooks", "/module_name"));
+            m
+        }
+        _ => return false,
+    };
+    modules.retain(|m| !m.is_empty() && !GENERATED.contains(&m.as_str()));
     modules.sort();
     modules.dedup();
     if modules.is_empty() {
@@ -255,7 +266,7 @@ fn attribute_ftrace_callbacks(hook: &mut Hook) -> bool {
         pids: Vec::new(),
         exe: None,
         exe_sha256: None,
-        // Every callback module must be packaged for the hook to be explained.
+        // Every module must be packaged for the hook to be explained.
         package: packages
             .iter()
             .all(Option::is_some)

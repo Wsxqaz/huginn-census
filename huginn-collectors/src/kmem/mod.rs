@@ -15,9 +15,11 @@ pub mod ftrace;
 pub mod kcore;
 pub mod ksyms;
 pub mod modules;
+pub mod netfilter;
 
+use std::collections::HashMap;
 use std::fs;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use huginn_core::CollectError;
 use serde_json::{Value, json};
@@ -31,6 +33,7 @@ pub struct Kmem {
     pub btf: Btf,
     pub syms: Ksyms,
     modules: OnceLock<modules::ModuleWalk>,
+    module_btf: Mutex<HashMap<String, Result<&'static Btf, String>>>,
 }
 
 static KMEM: OnceLock<Result<Kmem, String>> = OnceLock::new();
@@ -64,6 +67,7 @@ fn open() -> Result<Kmem, String> {
         btf,
         syms,
         modules: OnceLock::new(),
+        module_btf: Mutex::new(HashMap::new()),
     })
 }
 
@@ -72,6 +76,24 @@ impl Kmem {
     /// code-pointer resolution.
     pub fn modules(&self) -> &modules::ModuleWalk {
         self.modules.get_or_init(|| modules::walk(self))
+    }
+
+    /// Types for structs a module defines, e.g. nf_tables' `nft_chain`: vmlinux if
+    /// the module is built in, else the module's split BTF, parsed once.
+    pub fn btf_for(&'static self, module: &str, wanted: &str) -> Result<&'static Btf, String> {
+        if self.btf.has_struct(wanted) {
+            return Ok(&self.btf);
+        }
+        let mut cache = self.module_btf.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .entry(module.to_string())
+            .or_insert_with(|| {
+                let path = format!("/sys/kernel/btf/{module}");
+                let data = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                let btf = Btf::parse_split(&data, &self.btf).map_err(|e| format!("{path}: {e}"))?;
+                Ok(&*Box::leak(Box::new(btf)))
+            })
+            .clone()
     }
 
     /// A global the walker needs, by name. Must exist exactly once in the core kernel.
@@ -97,18 +119,29 @@ impl Kmem {
             return CodeRef::named(addr, s.name.clone(), s.addr, None, Backing::Kallsyms);
         }
 
-        if let Some((owner, base)) = self.modules().module_at(addr) {
+        if let Some((m, base)) = self.modules().module_at(addr) {
+            let owner = m.name.clone();
             // Only a symbol of the owning module, inside the same region, names it.
-            return match self
+            if let Some(s) = self
                 .syms
                 .nearest_in(addr, Some(&owner))
                 .filter(|s| s.addr >= base)
             {
-                Some(s) => {
-                    CodeRef::named(addr, s.name.clone(), s.addr, Some(owner), Backing::Kallsyms)
+                return CodeRef::named(
+                    addr,
+                    s.name.clone(),
+                    s.addr,
+                    Some(owner),
+                    Backing::Kallsyms,
+                );
+            }
+            // The module's memory exists but kallsyms doesn't list it: kallsyms
+            // walks the same `modules` list a hiding module unlinks itself from.
+            // Its own symbol table still names the code.
+            return match modules::module_symbol(self, m, addr).filter(|(_, a)| *a >= base) {
+                Some((name, at)) => {
+                    CodeRef::named(addr, name, at, Some(owner), Backing::ModuleMemoryOnly)
                 }
-                // The module's memory exists but kallsyms doesn't list it: kallsyms
-                // walks the same `modules` list a hiding module unlinks itself from.
                 None => CodeRef {
                     addr,
                     symbol: None,
@@ -147,7 +180,8 @@ impl Kmem {
 pub enum Backing {
     /// kallsyms names it.
     Kallsyms,
-    /// Inside a module found by walking memory, but kallsyms has no symbol for it.
+    /// Inside a module found by walking memory, but /proc/kallsyms has no symbol
+    /// for it (the symbol, if any, comes from the module's own table).
     ModuleMemoryOnly,
     /// Not core text, not any module, not generated code.
     None,

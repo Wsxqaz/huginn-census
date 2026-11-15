@@ -5,7 +5,7 @@
       "desc": "firewall chain is its own hook on ipv4 and ipv6 local_in",
       "match": {"class": "netfilter", "ref_kind": "nft_chain", "ref_value": {"netns": null, "family": "inet", "table": "hgn", "chain": "input"}},
       "expect": {
-        "sources_include": ["nfnetlink_hooks"],
+        "sources_include": ["nfnetlink_hooks", "kmem_nf_hooks"],
         "observations_include": [
           {"family": "ipv4", "hook_name": "local_in", "priority": 0},
           {"family": "ipv6", "hook_name": "local_in", "priority": 0}
@@ -16,6 +16,7 @@
       "desc": "second chain on the same hook is a separate hook",
       "match": {"class": "netfilter", "ref_kind": "nft_chain", "ref_value": {"netns": null, "family": "inet", "table": "rogue", "chain": "input"}},
       "expect": {
+        "sources_include": ["nfnetlink_hooks", "kmem_nf_hooks"],
         "observations_include": [
           {"family": "ipv4", "hook_name": "local_in", "priority": -10},
           {"family": "ipv6", "hook_name": "local_in", "priority": -10}

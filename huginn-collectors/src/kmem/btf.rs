@@ -3,7 +3,7 @@
 //!
 //! Format: include/uapi/linux/btf.h. Module BTF (`/sys/kernel/btf/<mod>`) is split
 //! BTF: its type ids continue after vmlinux's and its string offsets continue
-//! after vmlinux's string section. Only vmlinux is needed today.
+//! after vmlinux's string section, so it is parsed against the vmlinux `Btf`.
 
 use std::collections::HashMap;
 
@@ -68,9 +68,13 @@ struct Type {
 
 #[derive(Debug)]
 pub struct Btf {
-    /// Indexed by type id; id 0 is void.
+    /// Indexed by type id - `first_id`; for vmlinux id 0 is void.
     types: Vec<Type>,
     by_name: HashMap<String, Vec<u32>>,
+    /// vmlinux, for module (split) BTF.
+    base: Option<&'static Btf>,
+    first_id: u32,
+    strs: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -116,6 +120,15 @@ fn le_u32(b: &[u8], off: usize) -> Result<u32, BtfError> {
 
 impl Btf {
     pub fn parse(data: &[u8]) -> Result<Btf, BtfError> {
+        Self::parse_with(data, None)
+    }
+
+    /// Module BTF, whose type ids and strings continue vmlinux's.
+    pub fn parse_split(data: &[u8], base: &'static Btf) -> Result<Btf, BtfError> {
+        Self::parse_with(data, Some(base))
+    }
+
+    fn parse_with(data: &[u8], base: Option<&'static Btf>) -> Result<Btf, BtfError> {
         let magic = data
             .get(0..2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -134,17 +147,26 @@ impl Btf {
         let strs = data
             .get(hdr_len + str_off..hdr_len + str_off + str_len)
             .ok_or(BtfError::Malformed("string section out of bounds"))?;
+        let base_strs = base.map_or(0, |b| b.strs.len());
         let name = |off: u32| -> String {
-            let s = strs.get(off as usize..).unwrap_or(&[]);
+            let off = off as usize;
+            let s = match base {
+                Some(b) if off < base_strs => &b.strs[off..],
+                _ => strs.get(off - base_strs..).unwrap_or(&[]),
+            };
             let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
             String::from_utf8_lossy(&s[..end]).into_owned()
         };
 
-        let mut types = vec![Type {
-            name: String::new(),
-            kind: Kind::Other,
-            size_or_type: 0,
-        }];
+        let first_id = base.map_or(0, Btf::count);
+        let mut types = Vec::new();
+        if base.is_none() {
+            types.push(Type {
+                name: String::new(),
+                kind: Kind::Other,
+                size_or_type: 0,
+            });
+        }
         let mut r = Reader {
             buf: types_buf,
             pos: 0,
@@ -243,16 +265,50 @@ impl Btf {
         let mut by_name: HashMap<String, Vec<u32>> = HashMap::new();
         for (id, t) in types.iter().enumerate() {
             if !t.name.is_empty() && matches!(t.kind, Kind::Struct { .. } | Kind::Enum { .. }) {
-                by_name.entry(t.name.clone()).or_default().push(id as u32);
+                by_name
+                    .entry(t.name.clone())
+                    .or_default()
+                    .push(first_id + id as u32);
             }
         }
-        Ok(Btf { types, by_name })
+        Ok(Btf {
+            types,
+            by_name,
+            base,
+            first_id,
+            strs: if base.is_none() {
+                strs.to_vec()
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    /// Number of type ids, including the base's.
+    fn count(&self) -> u32 {
+        self.first_id + self.types.len() as u32
+    }
+
+    fn get(&self, id: u32) -> Option<&Type> {
+        match self.base {
+            Some(b) if id < self.first_id => b.get(id),
+            _ => self.types.get(id.checked_sub(self.first_id)? as usize),
+        }
+    }
+
+    fn ty(&self, id: u32) -> &Type {
+        static VOID: Type = Type {
+            name: String::new(),
+            kind: Kind::Other,
+            size_or_type: 0,
+        };
+        self.get(id).unwrap_or(&VOID)
     }
 
     /// Strip typedefs and qualifiers.
     fn resolve(&self, mut id: u32) -> u32 {
         for _ in 0..32 {
-            match self.types.get(id as usize) {
+            match self.get(id) {
                 Some(t) if matches!(t.kind, Kind::Alias) => id = t.size_or_type,
                 _ => break,
             }
@@ -263,24 +319,26 @@ impl Btf {
     /// The struct or union named `name`. Several types can share a name (rare);
     /// the one with members wins over an empty forward-ish copy.
     pub fn struct_id(&self, name: &str) -> Result<u32, BtfError> {
-        self.by_name
-            .get(name)
-            .and_then(|ids| {
-                ids.iter()
-                    .copied()
-                    .filter(|&id| matches!(self.types[id as usize].kind, Kind::Struct { .. }))
-                    .max_by_key(|&id| match &self.types[id as usize].kind {
-                        Kind::Struct { members } => members.len(),
-                        _ => 0,
-                    })
-            })
-            .ok_or_else(|| BtfError::NoType(format!("struct {name}")))
+        let own = self.by_name.get(name).and_then(|ids| {
+            ids.iter()
+                .copied()
+                .filter(|&id| matches!(self.ty(id).kind, Kind::Struct { .. }))
+                .max_by_key(|&id| match &self.ty(id).kind {
+                    Kind::Struct { members } => members.len(),
+                    _ => 0,
+                })
+        });
+        match (own, self.base) {
+            (Some(id), _) => Ok(id),
+            (None, Some(b)) => b.struct_id(name),
+            (None, None) => Err(BtfError::NoType(format!("struct {name}"))),
+        }
     }
 
     /// Size in bytes of a type (after stripping typedefs).
     pub fn size_of(&self, id: u32) -> u64 {
         let id = self.resolve(id);
-        let t = &self.types[id as usize];
+        let t = self.ty(id);
         match &t.kind {
             Kind::Ptr => 8,
             Kind::Array { elem, len } => self.size_of(*elem) * *len as u64,
@@ -291,7 +349,7 @@ impl Btf {
     /// Find a direct member, looking through anonymous structs and unions.
     /// Returns the member with its offset relative to `struct_id`.
     pub fn member(&self, struct_id: u32, name: &str) -> Option<Member> {
-        let Kind::Struct { members } = &self.types[self.resolve(struct_id) as usize].kind else {
+        let Kind::Struct { members } = &self.ty(self.resolve(struct_id)).kind else {
             return None;
         };
         for m in members {
@@ -337,7 +395,7 @@ impl Btf {
             }
             bits += m.bit_offset as u64;
             id = self.resolve(m.type_id);
-            if let Kind::Array { elem, len } = self.types[id as usize].kind {
+            if let Kind::Array { elem, len } = self.ty(id).kind {
                 if index >= len as u64 && len != 0 {
                     return Err(BtfError::Malformed("array index out of range"));
                 }
@@ -353,6 +411,23 @@ impl Btf {
         Ok((bits / 8, id))
     }
 
+    /// A direct member that may be a bitfield: (byte offset, bit shift, bit width),
+    /// for reading a little-endian word at the byte offset.
+    pub fn bitfield(&self, struct_name: &str, name: &str) -> Result<(u64, u32, u32), BtfError> {
+        let id = self.struct_id(struct_name)?;
+        let m = self
+            .member(id, name)
+            .ok_or_else(|| BtfError::NoMember(struct_name.into(), name.into()))?;
+        let bits = match m.bitfield_size {
+            0 => (self.size_of(m.type_id) * 8) as u32,
+            n => n,
+        };
+        if bits == 0 || bits > 32 {
+            return Err(BtfError::Malformed("bitfield wider than 32 bits"));
+        }
+        Ok(((m.bit_offset / 8) as u64, m.bit_offset % 8, bits))
+    }
+
     /// Size of the named struct.
     pub fn struct_size(&self, name: &str) -> Result<u64, BtfError> {
         Ok(self.size_of(self.struct_id(name)?))
@@ -361,7 +436,7 @@ impl Btf {
     /// Length of an array member, e.g. `("net", "nf.hooks_ipv4")`.
     pub fn array_len(&self, struct_name: &str, path: &str) -> Result<u32, BtfError> {
         let (_, id) = self.member_path(struct_name, path)?;
-        match self.types[id as usize].kind {
+        match self.ty(id).kind {
             Kind::Array { len, .. } => Ok(len),
             _ => Err(BtfError::Malformed("member is not an array")),
         }
@@ -369,10 +444,13 @@ impl Btf {
 
     /// Value of an enumerator by name, searching every enum.
     pub fn enum_value(&self, name: &str) -> Option<i64> {
-        self.types.iter().find_map(|t| match &t.kind {
-            Kind::Enum { values } => values.iter().find(|(n, _)| n == name).map(|(_, v)| *v),
-            _ => None,
-        })
+        self.types
+            .iter()
+            .find_map(|t| match &t.kind {
+                Kind::Enum { values } => values.iter().find(|(n, _)| n == name).map(|(_, v)| *v),
+                _ => None,
+            })
+            .or_else(|| self.base.and_then(|b| b.enum_value(name)))
     }
 
     pub fn has_struct(&self, name: &str) -> bool {
@@ -503,5 +581,55 @@ mod tests {
         );
         assert_eq!(btf.array_len("module", "name").unwrap(), 56);
         assert!(btf.enum_value("FTRACE_OPS_FL_ENABLED").is_some());
+        for (s, m) in [
+            ("net", "list"),
+            ("net", "ns.inum"),
+            ("net", "nf.hooks_ipv4"),
+            ("nf_hook_entries", "num_hook_entries"),
+            ("nf_hook_entries", "hooks"),
+            ("nf_hook_entry", "hook"),
+            ("nf_hook_entry", "priv"),
+            ("nf_hook_ops", "hook"),
+            ("nf_hook_ops", "priv"),
+            ("nf_hook_ops", "pf"),
+            ("nf_hook_ops", "hooknum"),
+            ("nf_hook_ops", "priority"),
+            ("module", "kallsyms"),
+            ("mod_kallsyms", "symtab"),
+            ("mod_kallsyms", "num_symtab"),
+            ("mod_kallsyms", "strtab"),
+        ] {
+            assert!(btf.offset_of(s, m).is_ok(), "{s}.{m}");
+        }
+        assert_eq!(btf.array_len("net", "nf.hooks_ipv4").unwrap(), 5);
+        // A bitfield: 8 bits right after the u8 `pf`.
+        let (pf, _, _) = btf.bitfield("nf_hook_ops", "pf").unwrap();
+        assert_eq!(
+            btf.bitfield("nf_hook_ops", "hook_ops_type").unwrap(),
+            (pf + 1, 0, 8)
+        );
+    }
+
+    /// nf_tables' module BTF is split BTF on top of vmlinux.
+    #[test]
+    fn reads_split_module_btf() {
+        let (Ok(base), Ok(module)) = (
+            std::fs::read("/sys/kernel/btf/vmlinux"),
+            std::fs::read("/sys/kernel/btf/nf_tables"),
+        ) else {
+            eprintln!("skipping: nf_tables BTF not present");
+            return;
+        };
+        let base: &'static Btf = Box::leak(Box::new(Btf::parse(&base).unwrap()));
+        let btf = Btf::parse_split(&module, base).unwrap();
+        assert!(btf.offset_of("nft_chain", "name").is_ok());
+        assert!(btf.offset_of("nft_chain", "table").is_ok());
+        assert!(btf.offset_of("nft_table", "name").is_ok());
+        let (_, _, bits) = btf.bitfield("nft_table", "family").unwrap();
+        assert_eq!(bits, 6);
+        // Base types resolve through the module BTF.
+        assert_eq!(btf.offset_of("list_head", "prev").unwrap(), 8);
+        assert!(btf.enum_value("NF_HOOK_OP_NF_TABLES").is_some());
+        assert!(!base.has_struct("nft_chain") || btf.has_struct("nft_chain"));
     }
 }

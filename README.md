@@ -91,6 +91,7 @@ host really is. See also `man ./dist/huginn.8`.
 | ftrace callbacks | `kmem_ftrace_ops` | `ftrace_ops_list` and each ops' filter hash, read from kernel memory | – |
 | livepatches | `sys_livepatch` | `/sys/kernel/livepatch` | – |
 | netfilter hooks | `nfnetlink_hooks` | `NFNL_SUBSYS_HOOK` dump, per family/hook, in every network namespace | – |
+| netfilter hooks | `kmem_nf_hooks` | each namespace's `nf_hook_entries` tables, read from kernel memory | – |
 | fanotify listeners | `proc_fanotify` | fanotify fds in `/proc/*/fdinfo` | – |
 
 **Source groups.** Collectors that read the same kernel structure share a
@@ -132,6 +133,18 @@ They need `CONFIG_PROC_KCORE`, `CONFIG_DEBUG_INFO_BTF` and
   A callback that kallsyms can't name (a hidden module's memory, or memory no
   module covers) also gets the `UnbackedCode` flag. A callback in a module
   makes that module the hook's owner.
+- **Netfilter** hook tables are read in every namespace on
+  `net_namespace_list`, including ones no process or mount reaches, and on
+  kernels without `nfnetlink_hook` (such as Debian's). nft chains are named
+  through nf_tables' module BTF and BPF programs by id, so each entry merges
+  with its `nfnetlink_hooks` sighting. A different number of entries in the two
+  views for one namespace and hook is `Inconsistent`. So is an entry whose
+  function differs from the `nf_hook_ops` it was registered with (patched in
+  place, which nfnetlink can't see), and a hook function kallsyms can't name
+  gets `UnbackedCode`.
+
+Code in a module that unlinked itself is still named, from the module's own
+symbol table, the same one the kernel's `%ps` uses.
 
 **Groups column.** The groups (A, B, C, E) exist only for BPF. A dash means the
 collector has no independent view from another group. Modules, ftrace and
@@ -184,8 +197,8 @@ tests/vm/run.py       # end-to-end tests in disposable VMs
 The VM suite boots clean Debian 12 (kernel 6.1) and Fedora 44 (6.19) cloud
 images under qemu/KVM without root. In each one it creates known hooks (pinned
 and process-held BPF programs, an fentry program, a kprobe, nft chains, and an
-out-of-tree module that hooks a function through ftrace, visible or unlinked
-from the module list), scans, and checks the report. It also fails any scan that makes the kernel load a
+out-of-tree module that hooks a function through ftrace and adds a netfilter
+hook, visible or unlinked from the module list), scans, and checks the report. It also fails any scan that makes the kernel load a
 module. See [tests/vm/README.md](tests/vm/README.md).
 
 ## Layout
@@ -207,18 +220,17 @@ PLAN.md             design notes and milestones
   by a running tool (bpftrace's, for example) show as `Orphan`/`Unexplained`.
 - **ftrace trampolines are not attributed.** A trampoline in `enabled_functions`
   is not yet joined back to the BPF program or link that installed it.
-- **Netfilter is not yet read from memory.** Walking each namespace's
-  `nf_hook_entries` would give netfilter a second view, and would cover
-  kernels without `CONFIG_NETFILTER_NETLINK_HOOK`. Other structures still to
-  walk: `kprobe_table`, livepatch, tracepoint probes, LSM hooks, notifier
-  chains.
+- **Netdev netfilter hooks are not read.** Ingress and egress hooks hang off
+  each `net_device`; neither netfilter collector reads them yet.
+- **More kernel structures to walk:** `kprobe_table`, livepatch, tracepoint
+  probes, LSM hooks, notifier chains.
 - **No load-time event view.** Source group D (BPF LSM ledger,
   `PERF_RECORD_BPF_EVENT`) is not collected.
 - **No liveness heartbeat.** `NotFiring` relies on the kernel's run counters,
   which are off by default.
 - **Platform coverage.** Tested on x86-64 Debian 12 and Fedora 44 only.
   Kernels built without `CONFIG_NETFILTER_NETLINK_HOOK`, such as Debian's cloud
-  kernel, cannot report netfilter hooks.
+  kernel, have only the memory view of netfilter hooks.
 - **Catalog is small.** It covers Falco, Tetragon, Tracee, bpftrace, systemd,
   Cilium, Katran, iproute2, and huginn itself.
 

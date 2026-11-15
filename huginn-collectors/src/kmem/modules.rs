@@ -27,6 +27,8 @@ pub struct KModule {
     pub taints: u64,
     /// (base, size) of each memory region (text, data, init, ...).
     pub ranges: Vec<(u64, u64)>,
+    /// `struct mod_kallsyms *`: the module's own symbol table, 0 if none.
+    pub kallsyms: u64,
 }
 
 #[derive(Default)]
@@ -40,7 +42,7 @@ pub type WalkResult = Result<Vec<KModule>, String>;
 impl ModuleWalk {
     /// The module whose memory contains `addr`, from either walk, with the base
     /// of the region it falls in.
-    pub fn module_at(&self, addr: u64) -> Option<(String, u64)> {
+    pub fn module_at(&self, addr: u64) -> Option<(&KModule, u64)> {
         [&self.list, &self.tree]
             .into_iter()
             .flatten()
@@ -50,9 +52,66 @@ impl ModuleWalk {
                 m.ranges
                     .iter()
                     .find(|&&(b, s)| addr >= b && addr < b + s)
-                    .map(|&(b, _)| (m.name.clone(), b))
+                    .map(|&(b, _)| (m, b))
             })
     }
+}
+
+const ELF64_SYM_SIZE: u64 = 24;
+const STT_FUNC: u8 = 2;
+const MAX_MODULE_SYMS: u64 = 1 << 17;
+
+/// Name `addr` from the module's own symbol table (`mod->kallsyms`), which the
+/// kernel's `%ps` uses too. /proc/kallsyms reaches it only through the `modules`
+/// list, so this still names code of a module that unlinked itself.
+/// Returns the function symbol containing `addr`, or the nearest one below it.
+pub fn module_symbol(k: &Kmem, m: &KModule, addr: u64) -> Option<(String, u64)> {
+    if m.kallsyms == 0 {
+        return None;
+    }
+    let b = &k.btf;
+    let symtab = k
+        .kcore
+        .u64(m.kallsyms + b.offset_of("mod_kallsyms", "symtab").ok()?)
+        .ok()?;
+    let num = k
+        .kcore
+        .u32(m.kallsyms + b.offset_of("mod_kallsyms", "num_symtab").ok()?)
+        .ok()? as u64;
+    let strtab = k
+        .kcore
+        .u64(m.kallsyms + b.offset_of("mod_kallsyms", "strtab").ok()?)
+        .ok()?;
+    if symtab == 0 || strtab == 0 || num > MAX_MODULE_SYMS {
+        return None;
+    }
+    let mut raw = vec![0u8; (num * ELF64_SYM_SIZE) as usize];
+    k.kcore.read(symtab, &mut raw).ok()?;
+    let best = elf_nearest_func(&raw, addr)?;
+    let name = k.kcore.cstr_ptr(strtab + best.0 as u64, 256).ok()?;
+    (!name.is_empty()).then_some((name, best.1))
+}
+
+/// (st_name, st_value) of the function symbol in an Elf64_Sym table that
+/// contains `addr`, else the closest one at or below it.
+fn elf_nearest_func(table: &[u8], addr: u64) -> Option<(u32, u64)> {
+    let mut best: Option<(u32, u64)> = None;
+    for sym in table.chunks_exact(ELF64_SYM_SIZE as usize) {
+        let st_name = u32::from_le_bytes(sym[0..4].try_into().unwrap());
+        let st_info = sym[4];
+        let value = u64::from_le_bytes(sym[8..16].try_into().unwrap());
+        let size = u64::from_le_bytes(sym[16..24].try_into().unwrap());
+        if st_info & 0xf != STT_FUNC || st_name == 0 || value > addr {
+            continue;
+        }
+        if addr < value + size {
+            return Some((st_name, value));
+        }
+        if best.is_none_or(|(_, v)| value > v) {
+            best = Some((st_name, value));
+        }
+    }
+    best
 }
 
 /// Struct offsets for reading one `struct module`.
@@ -62,6 +121,7 @@ struct Layout {
     name_len: usize,
     state: u64,
     taints: Option<u64>,
+    kallsyms: Option<u64>,
     /// Offsets of (base, size) pairs; size is an `unsigned int`.
     ranges: Vec<(u64, u64)>,
     unformed: Option<i64>,
@@ -107,6 +167,7 @@ fn layout(k: &Kmem) -> Result<Layout, String> {
         name_len: b.array_len("module", "name").map_err(e)? as usize,
         state: b.offset_of("module", "state").map_err(e)?,
         taints: b.offset_of("module", "taints").ok(),
+        kallsyms: b.offset_of("module", "kallsyms").ok(),
         ranges,
         unformed: b.enum_value("MODULE_STATE_UNFORMED"),
         states,
@@ -126,6 +187,10 @@ fn read_module(k: &Kmem, l: &Layout, addr: u64) -> Result<Option<KModule>, Strin
         return Err(format!("struct module at {addr:#x} has an unreadable name"));
     }
     let taints = match l.taints {
+        Some(off) => k.kcore.u64(addr + off).map_err(err)?,
+        None => 0,
+    };
+    let kallsyms = match l.kallsyms {
         Some(off) => k.kcore.u64(addr + off).map_err(err)?,
         None => 0,
     };
@@ -149,6 +214,7 @@ fn read_module(k: &Kmem, l: &Layout, addr: u64) -> Result<Option<KModule>, Strin
         state,
         taints,
         ranges,
+        kallsyms,
     }))
 }
 
@@ -313,19 +379,44 @@ mod tests {
             state: "Live".into(),
             taints: 0,
             ranges: vec![(base, 0x1000)],
+            kallsyms: 0,
         };
         let w = ModuleWalk {
             list: Some(Ok(vec![m("listed", 0xffffffffc0000000)])),
             tree: Some(Ok(vec![m("hidden", 0xffffffffc0100000)])),
         };
+        let at = |a| w.module_at(a).map(|(m, b)| (m.name.clone(), b));
         assert_eq!(
-            w.module_at(0xffffffffc0000010),
+            at(0xffffffffc0000010),
             Some(("listed".into(), 0xffffffffc0000000))
         );
         assert_eq!(
-            w.module_at(0xffffffffc0100fff),
+            at(0xffffffffc0100fff),
             Some(("hidden".into(), 0xffffffffc0100000))
         );
-        assert_eq!(w.module_at(0xffffffffc0101000), None);
+        assert_eq!(at(0xffffffffc0101000), None);
+    }
+
+    #[test]
+    fn nearest_function_in_elf_symtab() {
+        let sym = |name: u32, info: u8, value: u64, size: u64| {
+            let mut v = name.to_le_bytes().to_vec();
+            v.extend([info, 0, 0, 0]);
+            v.extend(value.to_le_bytes());
+            v.extend(size.to_le_bytes());
+            v
+        };
+        let table = [
+            sym(0, 0, 0, 0),
+            sym(1, STT_FUNC, 0x1000, 0x20),
+            sym(9, 1, 0x1030, 8), // object, not a function
+            sym(5, STT_FUNC, 0x1040, 0x10),
+        ]
+        .concat();
+        assert_eq!(elf_nearest_func(&table, 0x1010), Some((1, 0x1000)));
+        assert_eq!(elf_nearest_func(&table, 0x1044), Some((5, 0x1040)));
+        // Past a function's end, the nearest one below still names it.
+        assert_eq!(elf_nearest_func(&table, 0x1034), Some((1, 0x1000)));
+        assert_eq!(elf_nearest_func(&table, 0xfff), None);
     }
 }

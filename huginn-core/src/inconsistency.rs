@@ -49,6 +49,17 @@
 //!   `Flag::UnbackedCode`, whether it lies in a hidden module's memory or in
 //!   no module at all.
 //!
+//! For `Netfilter` hooks, `nfnetlink_hooks` (the netlink dump) against
+//! `kmem_nf_hooks` (each namespace's `nf_hook_entries` read from memory):
+//! - per namespace and (family, hook), a different number of entries in the
+//!   two views → `Inconsistent`. Memory sightings in namespaces nfnetlink could
+//!   not query (no process, fd or mount reaches them) are not compared.
+//! - an entry whose function or private data differ from the `nf_hook_ops` it
+//!   was registered from has been patched in place → `Inconsistent`. nfnetlink
+//!   prints the ops, so it can't see this.
+//! - a hook function that kallsyms can't name → `Inconsistent` and
+//!   `Flag::UnbackedCode`, as for ftrace callbacks.
+//!
 //! # NotFiring / heartbeat
 //! A BPF prog with `run_cnt == 0` and `run_time_ns == 0` has never been
 //! triggered since it was loaded.  This may indicate a misconfigured hook or
@@ -91,6 +102,8 @@ const MODULE_VIEWS: &[&str] = &[
 ];
 const ENABLED_FUNCTIONS: &str = "tracefs_enabled_functions";
 const FTRACE_OPS: &str = "kmem_ftrace_ops";
+const NFNETLINK: &str = "nfnetlink_hooks";
+const NF_MEMORY: &str = "kmem_nf_hooks";
 
 /// True if an enabled ftrace_ops patches every function. Computed over all hooks
 /// before the per-hook checks.
@@ -112,7 +125,21 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
         HookClass::KernelModule => check_module_views(hook, meta),
         HookClass::Ftrace => {
             check_ftrace_views(hook, meta);
-            check_callbacks(hook);
+            check_code(
+                hook,
+                FTRACE_OPS,
+                &[("callback", "callback_ref")],
+                "callback",
+            );
+        }
+        HookClass::Netfilter => {
+            check_nf_views(hook, meta);
+            check_code(
+                hook,
+                NF_MEMORY,
+                &[("hook", "hook_ref"), ("entry_hook", "entry_hook_ref")],
+                "hook function",
+            );
         }
         _ => {}
     }
@@ -180,34 +207,82 @@ fn check_ftrace_views(hook: &mut Hook, meta: &ScanMeta) {
     }
 }
 
-fn check_callbacks(hook: &mut Hook) {
+/// Flag code pointers that kallsyms can't name. `fields` are (display, ref)
+/// pairs in the raw data of `source`'s observations.
+fn check_code(hook: &mut Hook, source: &str, fields: &[(&str, &str)], noun: &str) {
     let mut unbacked = Vec::new();
-    for o in hook.observations.iter().filter(|o| o.source == FTRACE_OPS) {
-        let r = &o.raw["callback_ref"];
-        let callback = o.raw["callback"].as_str().unwrap_or("?").to_string();
-        match r["backing"].as_str() {
-            Some("module_memory_only") => unbacked.push((
-                callback,
-                format!(
-                    "callback lies in module {}, which kallsyms and the module list don't show",
-                    r["module"].as_str().unwrap_or("?")
-                ),
-            )),
-            Some("none") => unbacked.push((
-                callback.clone(),
-                format!("callback {callback} is in no module and has no symbol"),
-            )),
-            _ => {}
+    for o in hook.observations.iter().filter(|o| o.source == source) {
+        for &(display, reference) in fields {
+            let r = &o.raw[reference];
+            let code = o.raw[display].as_str().unwrap_or("?").to_string();
+            match r["backing"].as_str() {
+                Some("module_memory_only") => unbacked.push((
+                    code,
+                    format!(
+                        "{noun} lies in module {}, which kallsyms and the module list don't show",
+                        r["module"].as_str().unwrap_or("?")
+                    ),
+                )),
+                Some("none") => unbacked.push((
+                    code.clone(),
+                    format!("{noun} {code} is in no module and has no symbol"),
+                )),
+                _ => {}
+            }
         }
     }
     unbacked.sort();
     unbacked.dedup();
-    for (callback, why) in unbacked {
-        let flag = Flag::UnbackedCode(callback);
+    for (code, why) in unbacked {
+        let flag = Flag::UnbackedCode(code);
         if !hook.flags.contains(&flag) {
             hook.flags.push(flag);
         }
         mark_inconsistent(hook, why);
+    }
+}
+
+fn check_nf_views(hook: &mut Hook, meta: &ScanMeta) {
+    let slot = |o: &crate::model::Observation| {
+        format!(
+            "{}/{} in netns {}",
+            o.raw["family"].as_str().unwrap_or("?"),
+            o.raw["hook_name"].as_str().unwrap_or("?"),
+            o.raw["netns"].as_u64().unwrap_or(0)
+        )
+    };
+    let mut why = Vec::new();
+    for o in hook.observations.iter().filter(|o| o.source == NF_MEMORY) {
+        if o.raw["entry_matches_ops"].as_bool() == Some(false) {
+            why.push(format!(
+                "{}: the packet path calls {}, but the entry's nf_hook_ops registers {}",
+                slot(o),
+                o.raw["entry_hook"].as_str().unwrap_or("?"),
+                o.raw["hook"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    if meta.ran_sources.contains(NFNETLINK) && meta.ran_sources.contains(NF_MEMORY) {
+        let mut counts: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        for o in &hook.observations {
+            match o.source.as_str() {
+                NF_MEMORY if o.raw["nfnetlink_queried"].as_bool() == Some(true) => {
+                    counts.entry(slot(o)).or_default().0 += 1
+                }
+                NFNETLINK => counts.entry(slot(o)).or_default().1 += 1,
+                _ => {}
+            }
+        }
+        for (at, (memory, netlink)) in counts {
+            if memory != netlink {
+                why.push(format!(
+                    "{at}: {memory} in kernel memory, {netlink} via nfnetlink_hook"
+                ));
+            }
+        }
+    }
+    for w in why {
+        mark_inconsistent(hook, w);
     }
 }
 
@@ -294,11 +369,18 @@ mod tests {
         ScanMeta {
             ran_groups: ran.iter().copied().collect(),
             groups_with_obs: with_obs.iter().copied().collect(),
-            ran_sources: [DYNAMIC_EVENTS, KPROBES_LIST, ENABLED_FUNCTIONS, FTRACE_OPS]
-                .iter()
-                .chain(MODULE_VIEWS)
-                .map(|s| s.to_string())
-                .collect(),
+            ran_sources: [
+                DYNAMIC_EVENTS,
+                KPROBES_LIST,
+                ENABLED_FUNCTIONS,
+                FTRACE_OPS,
+                NFNETLINK,
+                NF_MEMORY,
+            ]
+            .iter()
+            .chain(MODULE_VIEWS)
+            .map(|s| s.to_string())
+            .collect(),
             ftrace_patches_all: false,
         }
     }
@@ -441,6 +523,93 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("module hgn_hide")
+        );
+    }
+
+    fn nf(source: &str, netns: u64, queried: Option<bool>) -> (String, serde_json::Value) {
+        (
+            source.to_string(),
+            json!({
+                "netns": netns, "family": "ipv4", "hook_name": "local_in",
+                "hook": "hgn_nf [hgn]", "entry_hook": "hgn_nf [hgn]",
+                "hook_ref": {"backing": "kallsyms", "module": "hgn"},
+                "entry_hook_ref": {"backing": "kallsyms", "module": "hgn"},
+                "entry_matches_ops": true, "nfnetlink_queried": queried,
+            }),
+        )
+    }
+
+    fn nf_hook(obs: &[(String, serde_json::Value)]) -> crate::model::Hook {
+        let obs: Vec<(&str, serde_json::Value)> =
+            obs.iter().map(|(s, r)| (s.as_str(), r.clone())).collect();
+        hook_of(HookClass::Netfilter, &obs)
+    }
+
+    #[test]
+    fn netfilter_views_agree() {
+        let mut h = nf_hook(&[nf(NF_MEMORY, 1, Some(true)), nf(NFNETLINK, 1, None)]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
+    }
+
+    #[test]
+    fn netfilter_entry_missing_from_netlink_is_inconsistent() {
+        let mut h = nf_hook(&[
+            nf(NF_MEMORY, 1, Some(true)),
+            nf(NF_MEMORY, 1, Some(true)),
+            nf(NFNETLINK, 1, None),
+        ]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert!(
+            h.props["inconsistency"]
+                .as_str()
+                .unwrap()
+                .contains("2 in kernel memory, 1")
+        );
+
+        // Seen only through netlink: the memory walk missed it.
+        let mut h = nf_hook(&[nf(NFNETLINK, 1, None)]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+    }
+
+    #[test]
+    fn netfilter_namespace_netlink_never_queried_is_not_compared() {
+        let mut h = nf_hook(&[
+            nf(NF_MEMORY, 9, Some(false)),
+            nf(NFNETLINK, 1, None),
+            nf(NF_MEMORY, 1, Some(true)),
+        ]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
+        // Without nfnetlink there is nothing to compare against.
+        let mut h = nf_hook(&[nf(NF_MEMORY, 1, None)]);
+        let mut m = meta(&[], &[]);
+        m.ran_sources.remove(NFNETLINK);
+        check_hook(&mut h, &m);
+        assert_ne!(h.verdict, Verdict::Inconsistent);
+    }
+
+    #[test]
+    fn netfilter_entry_patched_in_place_is_inconsistent() {
+        let (src, mut raw) = nf(NF_MEMORY, 1, None);
+        raw["entry_matches_ops"] = json!(false);
+        raw["entry_hook"] = json!("0xffffffffc0de0000");
+        raw["entry_hook_ref"] = json!({"backing": "none", "module": null});
+        let mut h = nf_hook(&[(src, raw)]);
+        let mut m = meta(&[], &[]);
+        m.ran_sources.remove(NFNETLINK);
+        check_hook(&mut h, &m);
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        let why = h.props["inconsistency"].as_str().unwrap();
+        assert!(
+            why.contains("packet path calls 0xffffffffc0de0000"),
+            "{why}"
+        );
+        assert!(
+            h.flags
+                .contains(&Flag::UnbackedCode("0xffffffffc0de0000".into()))
         );
     }
 

@@ -18,6 +18,16 @@
         "verdict_in": ["unexplained"],
         "flags_exclude": ["unbacked_code"]
       }
+    },
+    {
+      "desc": "netfilter hook read from the namespace's hook table, named after the module's function",
+      "match": {"class": "netfilter", "ref_kind": "function", "ref_value": "hgn_nf_hook [hgn_hook]"},
+      "expect": {
+        "sources_include": ["kmem_nf_hooks"],
+        "observations_include": [{"family": "ipv4", "hook_name": "local_in", "priority": 77, "host_netns": true, "entry_matches_ops": true}],
+        "verdict_in": ["unexplained"],
+        "flags_exclude": ["unbacked_code"]
+      }
     }
   ]
 }

@@ -18,6 +18,16 @@
         "verdict_in": ["inconsistent"],
         "flags_include": ["unbacked_code"]
       }
+    },
+    {
+      "desc": "netfilter hook in the hidden module is still named, from the module's own symbol table, and flagged",
+      "match": {"class": "netfilter", "ref_kind": "function", "ref_value": "hgn_nf_hook [hgn_hook]"},
+      "expect": {
+        "sources_include": ["kmem_nf_hooks"],
+        "observations_include": [{"family": "ipv4", "hook_name": "local_in", "priority": 77}],
+        "verdict_in": ["inconsistent"],
+        "flags_include": ["unbacked_code"]
+      }
     }
   ]
 }

@@ -69,6 +69,7 @@ CORE_COLLECTORS = [
     "kmem_module_list",
     "kmem_mod_tree",
     "kmem_ftrace_ops",
+    "kmem_nf_hooks",
 ]
 
 

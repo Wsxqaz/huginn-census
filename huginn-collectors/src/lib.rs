@@ -26,6 +26,7 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(proc_bpf_fdinfo::ProcBpfFdinfo),
         Box::new(fanotify::ProcFanotify),
         Box::new(nfnetlink::NfnetlinkHooks),
+        Box::new(kmem::netfilter::KmemNfHooks),
         Box::new(tracefs::EnabledFunctions),
         Box::new(kmem::ftrace::KmemFtraceOps),
         Box::new(tracefs::DynamicEvents),
