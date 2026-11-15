@@ -1,0 +1,281 @@
+//! Exe and package attribution for each hook's owners.
+//!
+//! Given a set of PIDs (from group C fdinfo observations or other sources),
+//! determines the executable, its sha256, whether it has been deleted, whether
+//! it was loaded from a memfd, and which package owns it.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::process::Command;
+
+use sha2::{Digest, Sha256};
+
+use crate::model::{Flag, Hook, HookClass, KernelRef, Owner, SourceGroup, Verdict};
+
+// ── exe discovery ──────────────────────────────────────────────────────────
+
+/// Information about the executable of one process.
+#[derive(Debug, Clone, Default)]
+pub struct ExeInfo {
+    /// Resolved exe path, or the raw symlink target on resolution failure.
+    pub path: String,
+    /// Lowercase hex sha256 of the binary on disk, if readable.
+    pub sha256: Option<String>,
+    /// True if the kernel appended " (deleted)" to the symlink target.
+    pub deleted: bool,
+    /// True if the path contains "memfd:" (anonymous executable).
+    pub memfd: bool,
+}
+
+/// Read exe info for one PID from `/proc/<pid>/exe`.
+pub fn exe_for_pid(pid: u32) -> Option<ExeInfo> {
+    let link = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let raw = link.to_string_lossy().into_owned();
+
+    let deleted = raw.ends_with(" (deleted)");
+    let memfd = raw.contains("memfd:");
+    let path = if deleted {
+        raw[..raw.len() - " (deleted)".len()].to_string()
+    } else {
+        raw.clone()
+    };
+
+    // sha256 of the actual file; skip if deleted/memfd/unreadable.
+    let sha256 = if !deleted && !memfd {
+        sha256_file(&path)
+    } else {
+        None
+    };
+
+    Some(ExeInfo {
+        path,
+        sha256,
+        deleted,
+        memfd,
+    })
+}
+
+fn sha256_file(path: &str) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let result = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in result {
+        write!(hex, "{b:02x}").ok();
+    }
+    Some(hex)
+}
+
+// ── package attribution ────────────────────────────────────────────────────
+
+/// Return the RPM package that owns `path`, or None.
+/// Falls back to dpkg-query on non-RPM systems.
+pub fn pkg_for_exe(path: &str) -> Option<String> {
+    // Try rpm first (Fedora/RHEL/SUSE/etc.)
+    let out = Command::new("rpm")
+        .args(["-qf", "--queryformat", "%{NAME}", path])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() && !s.contains("not owned") {
+            return Some(s);
+        }
+    }
+    // Try dpkg-query (Debian/Ubuntu)
+    let out = Command::new("dpkg-query")
+        .args(["-S", path])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let line = String::from_utf8_lossy(&out.stdout);
+        // "package: /path" format
+        if let Some((pkg, _)) = line.trim().split_once(':') {
+            return Some(pkg.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Return the RPM package that owns a kernel module by name.
+/// Looks up the module's on-disk path with `modinfo` first.
+pub fn pkg_for_module(name: &str) -> Option<String> {
+    let out = Command::new("modinfo")
+        .args(["-F", "filename", name])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() || path == "(builtin)" {
+        return None;
+    }
+    pkg_for_exe(&path)
+}
+
+// ── owner assembly ────────────────────────────────────────────────────────
+
+/// Build an `Owner` from a deduplicated list of PIDs.
+/// Picks the first PID whose exe is readable as the canonical exe.
+pub fn build_owner(pids: &[u32]) -> Owner {
+    let mut unique_pids = pids.to_vec();
+    unique_pids.sort();
+    unique_pids.dedup();
+
+    let mut exe: Option<String> = None;
+    let mut exe_sha256: Option<String> = None;
+    let mut package: Option<String> = None;
+
+    for &pid in &unique_pids {
+        if let Some(info) = exe_for_pid(pid) {
+            if exe.is_none() {
+                package = pkg_for_exe(&info.path);
+                exe_sha256 = info.sha256.clone();
+                exe = Some(info.path.clone());
+            }
+        }
+    }
+
+    Owner {
+        pids: unique_pids,
+        exe,
+        exe_sha256,
+        package,
+        vendor: None,
+    }
+}
+
+// ── hook attribution entry point ──────────────────────────────────────────
+
+/// Attribute ownership and assign preliminary verdict and flags for one hook.
+/// Called from `scan::scan` after the merge pass.
+pub fn attribute_hook(hook: &mut Hook) {
+    match hook.class {
+        HookClass::BpfProg | HookClass::BpfLink => attribute_bpf(hook),
+        HookClass::KernelModule => attribute_module(hook),
+        _ => {
+            // Other classes: attempt cross-reference via any group-C observations
+            // that may have been merged in (e.g. kprobe held as BPF perf_event fd).
+            // If none, leave Unexplained for M3.
+            let pids = pids_from_group_c(hook);
+            if !pids.is_empty() {
+                let owner = build_owner(&pids);
+                hook.verdict = pkg_verdict(&owner);
+                hook.owner = Some(owner);
+            }
+        }
+    }
+}
+
+fn attribute_bpf(hook: &mut Hook) {
+    let pids = pids_from_group_c(hook);
+
+    if pids.is_empty() {
+        // No live fd holder — orphaned prog or hidden via group-A filter.
+        hook.flags.push(Flag::Orphan);
+        hook.verdict = Verdict::Unexplained;
+        return;
+    }
+
+    let owner = build_owner(&pids);
+
+    // Flags from exe provenance.
+    for &pid in &owner.pids {
+        if let Some(info) = exe_for_pid(pid) {
+            if info.deleted && !hook.flags.contains(&Flag::DeletedExe) {
+                hook.flags.push(Flag::DeletedExe);
+            }
+            if info.memfd && !hook.flags.contains(&Flag::MemfdExe) {
+                hook.flags.push(Flag::MemfdExe);
+            }
+        }
+    }
+
+    hook.verdict = pkg_verdict(&owner);
+    hook.owner = Some(owner);
+}
+
+fn attribute_module(hook: &mut Hook) {
+    let mod_name = match &hook.kernel_ref {
+        KernelRef::Module(n) => n.clone(),
+        _ => return,
+    };
+
+    // Taint flags come from the ProcModules observation raw data.
+    let (out_of_tree, unsigned) = hook.observations.iter().fold((false, false), |acc, o| {
+        let oot = acc.0 || o.raw["out_of_tree"].as_bool().unwrap_or(false);
+        let uns = acc.1 || o.raw["unsigned"].as_bool().unwrap_or(false);
+        (oot, uns)
+    });
+
+    if out_of_tree {
+        hook.flags.push(Flag::OutOfTree);
+    }
+    if unsigned {
+        hook.flags.push(Flag::UnsignedModule);
+    }
+
+    let package = pkg_for_module(&mod_name);
+    let owner = Owner {
+        pids: Vec::new(),
+        exe: None,
+        exe_sha256: None,
+        package: package.clone(),
+        vendor: None,
+    };
+    hook.verdict = pkg_verdict(&owner);
+    hook.owner = Some(owner);
+}
+
+/// Collect PIDs from all group-C observations on this hook.
+fn pids_from_group_c(hook: &Hook) -> Vec<u32> {
+    hook.observations
+        .iter()
+        .filter(|o| o.group == SourceGroup::C)
+        .flat_map(|o| o.raw["pid"].as_u64().map(|p| p as u32))
+        .collect()
+}
+
+/// Assign a verdict based on whether we found a package owner.
+/// Catalog upgrades Explained/Unexplained → Known (done in catalog.rs).
+fn pkg_verdict(owner: &Owner) -> Verdict {
+    if owner.package.is_some() {
+        Verdict::Explained
+    } else {
+        Verdict::Unexplained
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_is_hex_64_chars() {
+        // Write a tmp file and hash it.
+        let path = "/tmp/huginn_sha256_test";
+        fs::write(path, b"hello world").unwrap();
+        let h = sha256_file(path).unwrap();
+        assert_eq!(h.len(), 64);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn exe_for_self() {
+        // /proc/self/exe resolves to our own test binary.
+        let info = exe_for_pid(std::process::id()).unwrap();
+        assert!(!info.path.is_empty());
+        assert!(!info.deleted);
+        assert!(!info.memfd);
+        assert!(info.sha256.is_some());
+    }
+
+    #[test]
+    fn exe_for_nonexistent_pid() {
+        // PID 0 never has a /proc entry.
+        assert!(exe_for_pid(0).is_none());
+    }
+}

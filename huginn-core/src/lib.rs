@@ -1,6 +1,8 @@
 //! Core of the huginn kernel hook census: the data model, the collector interface and
 //! the scan engine that merges observations from independent sources into hooks.
 
+pub mod attribution;
+pub mod catalog;
 pub mod collector;
 pub mod host;
 pub mod model;

@@ -1,0 +1,249 @@
+//! Hook catalog: known-good programs and their expected ownership signatures.
+//!
+//! The catalog is the source of `Verdict::Known` — it means "we expected this
+//! hook and can name the product it belongs to."
+//!
+//! Schema:
+//!   name            human-readable product name
+//!   vendor          vendor / project name shown in output
+//!   prog_name_pats  BPF prog name substrings (case-insensitive)
+//!   exe_substrings  substrings of the executable path (case-sensitive)
+//!   pkg_prefixes    prefixes of the RPM/dpkg package name
+//!
+//! Matching: any one field match is sufficient to call it Known.  An entry
+//! that matches on exe_substring or pkg_prefix but not prog_name is still
+//! Known; the catalog asserts "this vendor's programs are expected".
+//!
+//! Source files in catalog/entries/*.yaml define the same schema; the
+//! hardcoded entries here are generated from them and kept in sync manually
+//! until a build-script codegen step is added.
+
+use crate::model::{Hook, HookClass, Owner, Verdict};
+
+#[derive(Debug, Clone)]
+pub struct CatalogEntry {
+    pub name: &'static str,
+    pub vendor: &'static str,
+    pub prog_name_pats: &'static [&'static str],
+    pub exe_substrings: &'static [&'static str],
+    pub pkg_prefixes: &'static [&'static str],
+}
+
+/// The initial catalog v0.  Covers the most common security agents.
+pub static CATALOG: &[CatalogEntry] = &[
+    CatalogEntry {
+        name: "Falco",
+        vendor: "Falco/CNCF",
+        prog_name_pats: &["falco"],
+        exe_substrings: &["/falco", "/usr/bin/falco"],
+        pkg_prefixes: &["falco"],
+    },
+    CatalogEntry {
+        name: "Tetragon",
+        vendor: "Cilium/CNCF",
+        prog_name_pats: &["tetragon", "tgtp_", "tgls_"],
+        exe_substrings: &["/tetragon"],
+        pkg_prefixes: &["tetragon"],
+    },
+    CatalogEntry {
+        name: "Tracee",
+        vendor: "Aqua Security",
+        prog_name_pats: &["tracee"],
+        exe_substrings: &["/tracee"],
+        pkg_prefixes: &["tracee"],
+    },
+    CatalogEntry {
+        name: "bpftrace",
+        vendor: "bpftrace",
+        prog_name_pats: &["bpftrace"],
+        exe_substrings: &["/bpftrace"],
+        pkg_prefixes: &["bpftrace"],
+    },
+    CatalogEntry {
+        name: "systemd",
+        vendor: "systemd",
+        prog_name_pats: &["systemd"],
+        exe_substrings: &["/systemd", "/lib/systemd"],
+        pkg_prefixes: &["systemd"],
+    },
+    CatalogEntry {
+        name: "huginn",
+        vendor: "huginn",
+        prog_name_pats: &["huginn"],
+        exe_substrings: &["/huginn"],
+        pkg_prefixes: &["huginn"],
+    },
+    // Common Linux networking and security subsystems that install BPF hooks.
+    CatalogEntry {
+        name: "cilium",
+        vendor: "Cilium",
+        prog_name_pats: &["cilium", "cil_"],
+        exe_substrings: &["/cilium"],
+        pkg_prefixes: &["cilium"],
+    },
+    CatalogEntry {
+        name: "katran",
+        vendor: "Meta",
+        prog_name_pats: &["katran"],
+        exe_substrings: &["/katran"],
+        pkg_prefixes: &["katran"],
+    },
+    CatalogEntry {
+        name: "tc (iproute2)",
+        vendor: "iproute2",
+        prog_name_pats: &[],
+        exe_substrings: &["/tc", "/ip"],
+        pkg_prefixes: &["iproute", "iproute2"],
+    },
+];
+
+// ── matching ──────────────────────────────────────────────────────────────
+
+/// Check the hook's observations and owner against every catalog entry.
+/// Returns the first matching entry, or None.
+pub fn catalog_match<'a>(hook: &Hook, owner: &Owner) -> Option<&'a CatalogEntry> {
+    CATALOG
+        .iter()
+        .find(|&entry| matches_entry(entry, hook, owner))
+        .map(|v| v as _)
+}
+
+fn matches_entry(entry: &CatalogEntry, hook: &Hook, owner: &Owner) -> bool {
+    // 1. BPF prog name from observations (group A raw["name"])
+    if !entry.prog_name_pats.is_empty() {
+        let prog_name = hook
+            .observations
+            .iter()
+            .filter_map(|o| o.raw["name"].as_str())
+            .find(|n| !n.is_empty());
+        if let Some(name) = prog_name {
+            let lower = name.to_lowercase();
+            if entry.prog_name_pats.iter().any(|pat| lower.contains(*pat)) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Exe path substring
+    if let Some(exe) = &owner.exe {
+        if entry.exe_substrings.iter().any(|sub| exe.contains(*sub)) {
+            return true;
+        }
+    }
+
+    // 3. Package prefix
+    if let Some(pkg) = &owner.package {
+        if entry.pkg_prefixes.iter().any(|pre| pkg.starts_with(*pre)) {
+            return true;
+        }
+    }
+
+    // 4. Module name for KernelModule class
+    if hook.class == HookClass::KernelModule {
+        if let crate::model::KernelRef::Module(mod_name) = &hook.kernel_ref {
+            let lower = mod_name.to_lowercase();
+            if entry.prog_name_pats.iter().any(|pat| lower.contains(*pat)) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Apply catalog matching to a hook that already has an owner assigned.
+/// Upgrades `Explained` or `Unexplained` → `Known` on a match, and sets
+/// `owner.vendor`.
+pub fn apply_catalog(hook: &mut Hook) {
+    // Clone what we need so we don't borrow hook mutably and immutably.
+    let owner_snap = hook.owner.clone().unwrap_or_default();
+    if let Some(entry) = catalog_match(hook, &owner_snap) {
+        hook.verdict = Verdict::Known;
+        if let Some(ref mut owner) = hook.owner {
+            owner.vendor = Some(entry.vendor.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{HookClass, KernelRef, Observation, SourceGroup};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn make_hook(class: HookClass, name: &str, exe: &str, pkg: &str) -> Hook {
+        Hook {
+            id: "h0".into(),
+            class,
+            kernel_ref: KernelRef::BpfProgTag("aabb".into()),
+            attach_point: None,
+            observations: vec![Observation {
+                source: "bpf_prog_idr".into(),
+                group: SourceGroup::A,
+                raw: json!({ "name": name }),
+            }],
+            owner: Some(Owner {
+                pids: vec![],
+                exe: if exe.is_empty() {
+                    None
+                } else {
+                    Some(exe.into())
+                },
+                exe_sha256: None,
+                package: if pkg.is_empty() {
+                    None
+                } else {
+                    Some(pkg.into())
+                },
+                vendor: None,
+            }),
+            props: BTreeMap::new(),
+            verdict: Verdict::Unexplained,
+            flags: vec![],
+        }
+    }
+
+    #[test]
+    fn falco_matched_by_prog_name() {
+        let mut h = make_hook(HookClass::BpfProg, "falco_mmap", "", "");
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Known);
+        assert_eq!(
+            h.owner.as_ref().unwrap().vendor.as_deref(),
+            Some("Falco/CNCF")
+        );
+    }
+
+    #[test]
+    fn tetragon_matched_by_exe() {
+        let mut h = make_hook(
+            HookClass::BpfProg,
+            "some_prog",
+            "/usr/local/bin/tetragon",
+            "",
+        );
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Known);
+    }
+
+    #[test]
+    fn systemd_matched_by_package() {
+        let mut h = make_hook(HookClass::BpfProg, "cgroup_sock", "", "systemd-resolved");
+        // "systemd-resolved" starts with "systemd" prefix → match
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Known);
+    }
+
+    #[test]
+    fn unknown_prog_stays_unexplained() {
+        let mut h = make_hook(
+            HookClass::BpfProg,
+            "some_internal_prog",
+            "/sbin/unknown",
+            "",
+        );
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+}

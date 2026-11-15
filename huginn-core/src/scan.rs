@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::attribution;
+use crate::catalog;
 use crate::collector::{CollectError, Collector};
 use crate::model::{Hook, HookClass, KernelRef, Observation, Verdict};
 use crate::report::{HostInfo, Report, SCHEMA_VERSION, SkippedCheck};
 
-/// Run every collector and merge their observations into hooks keyed by
-/// (class, kernel object). Ownership and verdicts beyond the default are later stages.
+/// Run every collector, merge observations into hooks, attribute ownership,
+/// and assign verdicts.
 pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     let scanned_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -55,6 +57,12 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
                 raw: o.raw,
             });
         }
+    }
+
+    // ── attribution and verdict pass ────────────────────────────────────
+    for hook in hooks.values_mut() {
+        attribution::attribute_hook(hook);
+        catalog::apply_catalog(hook);
     }
 
     // Ids are positional within one report; `diff` will match on kernel_ref instead.
