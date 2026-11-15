@@ -38,14 +38,15 @@ DISTROS = {
         "sums": "https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS",
         "algo": "sha512",
         "packages": ["bpftool", "bpftrace", "python3"],
-        # Collector -> text its skip reason must contain on this distro's kernel.
-        "unsupported": {"nfnetlink_hooks": "CONFIG_NETFILTER_NETLINK_HOOK"},
+        # Collector -> text its skip reason must contain for the skip to be expected.
+        "allowed_skips": {"nfnetlink_hooks": "CONFIG_NETFILTER_NETLINK_HOOK not built"},
     },
     "fedora44": {
         "url": "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2",
         "sums": "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-44-1.7-x86_64-CHECKSUM",
         "algo": "sha256",
-        "packages": ["bpftool", "bpftrace", "python3"],
+        "packages": ["bpftool", "bpftrace", "nftables", "python3"],
+        "allowed_skips": {"nfnetlink_hooks": "nfnetlink_hook module not loaded"},
     },
 }
 
@@ -327,7 +328,7 @@ def hook_problems(hook: dict, expect: dict) -> list[str]:
     return probs
 
 
-def check_report(report: dict, expect: dict, unsupported: dict[str, str]) -> list[str]:
+def check_report(report: dict, expect: dict, allowed_skips: dict[str, str]) -> list[str]:
     failures = []
     skipped = {s["collector"]: s["reason"] for s in report["skipped"] if not s.get("partial")}
     for name, reason in skipped.items():
@@ -335,7 +336,7 @@ def check_report(report: dict, expect: dict, unsupported: dict[str, str]) -> lis
             failures.append(f"collector {name} failed: {reason}")
     for name in expect.get("require_collectors", CORE_COLLECTORS):
         if name in skipped and not skipped[name].startswith("failed:"):
-            if name in unsupported and unsupported[name] in skipped[name]:
+            if name in allowed_skips and allowed_skips[name] in skipped[name]:
                 continue
             failures.append(f"collector {name} skipped: {skipped[name]}")
     allowed_gaps = expect.get("allow_gaps", [])
@@ -378,15 +379,22 @@ def run_scenario(distro: str, scenario: str, stage: Path, outdir: Path, keep: bo
         (out / "setup.log").write_text(setup.stdout + setup.stderr)
         if setup.returncode != 0:
             return label, [f"setup.sh exited {setup.returncode}, see {out / 'setup.log'}"]
+        mods = "cut -d' ' -f1 /proc/modules | sort"
+        guest.ssh(f"{mods} > /tmp/mods.before")
         scan = guest.ssh("sudo /opt/huginn-test/huginn scan --json > /tmp/report.json", check=False)
         if scan.returncode != 0:
             return label, [f"huginn scan exited {scan.returncode}: {scan.stderr.strip()}"]
         guest.ssh("sudo /opt/huginn-test/huginn scan > /tmp/summary.txt; "
                   "sudo dmesg > /tmp/dmesg.txt; uname -r > /tmp/kernel.txt", check=False)
+        # huginn is read-only: a scan must never cause the kernel to load a module.
+        loaded = guest.ssh(f"{mods} | comm -13 /tmp/mods.before -").stdout.split()
         for name in ("report.json", "summary.txt", "dmesg.txt", "kernel.txt"):
             guest.get(f"/tmp/{name}", out / name)
         report = json.loads((out / "report.json").read_text())
-        return label, check_report(report, expect, DISTROS[distro].get("unsupported", {}))
+        failures = check_report(report, expect, DISTROS[distro].get("allowed_skips", {}))
+        if loaded:
+            failures.append(f"scan loaded kernel modules: {', '.join(loaded)}")
+        return label, failures
     except Exception as e:
         return label, [f"harness error: {e}"]
     finally:
@@ -415,7 +423,11 @@ def main() -> int:
     for d in distros:  # sequential: downloads and provisioning share bandwidth and disk
         golden_image(d)
 
-    jobs = [(d, s) for d in distros for s in scenarios]
+    def wanted(distro: str, scenario: str) -> bool:
+        only = json.loads((HERE / "scenarios" / scenario / "expect.json").read_text()).get("only_distros")
+        return only is None or distro in only
+
+    jobs = [(d, s) for d in distros for s in scenarios if wanted(d, s)]
     log(f"running {len(jobs)} scenario(s), {args.jobs} at a time; output in {outdir}")
     results = {}
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:

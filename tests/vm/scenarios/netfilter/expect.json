@@ -1,0 +1,15 @@
+{
+  "only_distros": ["fedora44"],
+  "hooks": [
+    {
+      "desc": "nft inet chain on ipv4 local_in",
+      "match": {"class": "netfilter", "raw": {"family": "ipv4", "hook_name": "local_in", "chain_table": "hgn", "chain_name": "input"}},
+      "expect": {"sources_include": ["nfnetlink_hooks"]}
+    },
+    {
+      "desc": "nft inet chain on ipv6 local_in",
+      "match": {"class": "netfilter", "raw": {"family": "ipv6", "hook_name": "local_in", "chain_table": "hgn", "chain_name": "input"}},
+      "expect": {"sources_include": ["nfnetlink_hooks"]}
+    }
+  ]
+}

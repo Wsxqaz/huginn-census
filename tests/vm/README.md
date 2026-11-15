@@ -23,7 +23,8 @@ root, no libvirt.
 2. **Images.** The first time a distro is used, its official cloud image is
    downloaded to `~/.cache/huginn-vmtest/images/` and checked against the
    distro's published checksum. It is then provisioned once with the test
-   tooling (`bpftool`, `python3`) into a read-only "golden" image. Changing a
+   tooling (`bpftool`, `bpftrace`, `python3`, and on Fedora `nftables`) into a
+   read-only "golden" image. Changing a
    distro's entry in `run.py` builds a new golden image.
 3. **Boot.** Each scenario gets a copy-on-write disk on top of the golden
    image, a fresh SSH key, and a new cloud-init instance ID. The guest uses
@@ -46,8 +47,13 @@ root, no libvirt.
 | `require_collectors` | all core collectors | must not appear in `skipped` |
 | `forbid_verdicts` | `["inconsistent"]` | no hook may have these verdicts |
 | `hooks` | `[]` | list of `{desc, match, expect}` |
+| `allow_gaps` | `[]` | substrings of partial-coverage gaps that are expected |
+| `only_distros` | all | run this scenario only on these distros |
 
-A collector that reports `failed:` is always a test failure.
+A collector that reports `failed:` is always a test failure, and so is a scan
+that causes the kernel to load a module (huginn is read-only). A distro's
+`allowed_skips` in `run.py` lists collectors its kernel legitimately can't run,
+with the text the skip reason must contain.
 
 `match` picks hooks by `class`, `ref_kind`, `ref_value`, and `raw` (key/value
 pairs that at least one observation's raw data must contain). At least one
