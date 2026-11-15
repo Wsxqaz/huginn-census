@@ -45,16 +45,16 @@ fn read_tracefs(rel: &str) -> Result<String, CollectError> {
 
 /// Reads `enabled_functions` (kernel/trace/ftrace.c `t_show`).
 ///
-/// Format per entry (v7.1):
+/// One line per patched function, with tab-separated details on the same line,
+/// and only the direct-call target on a continuation line:
 /// ```text
-/// sym[ [mod]] (refcnt) [R][I][D][O][M]
-/// \ttramp: addr (tramp_refcnt) ->tramp_sym
-/// \tops: N
+/// sym[ [mod]] (refcnt) [R][I][D][O][M]\ttramp: tramp (callback) ->tramp_func
+/// sym (refcnt) ...\ttramp: ERROR!
+/// sym (refcnt) ...\tops: ops (callback)
 /// \tdirect-->target
 /// \tdirect(jmp)-->target
 /// ```
-/// Each function that has at least one direct-call trampoline installed
-/// produces one `Observed` with class `Ftrace`, group `E`, and
+/// Each function produces one `Observed` with class `Ftrace`, group `E`, and
 /// `kernel_ref = KernelRef::Function(sym)`.
 pub struct EnabledFunctions;
 
@@ -76,32 +76,22 @@ pub(crate) fn parse_enabled_functions(text: &str) -> Vec<Observed> {
     let mut current: Option<EfEntry> = None;
 
     for line in text.lines() {
-        if line.starts_with('\t') {
+        if let Some(rest) = line.strip_prefix('\t') {
             // Continuation line belonging to the current entry.
             if let Some(ref mut entry) = current {
-                let rest = line.trim_start_matches('\t');
                 if let Some(sym) = rest.strip_prefix("direct-->") {
                     entry.direct_targets.push((sym.to_string(), false));
                 } else if let Some(sym) = rest.strip_prefix("direct(jmp)-->") {
                     entry.direct_targets.push((sym.to_string(), true));
-                } else if let Some(tramp) = rest.strip_prefix("tramp: ") {
-                    // "addr (refcnt) ->sym"
-                    if let Some(arrow) = tramp.find("->") {
-                        entry.tramp_sym = Some(tramp[arrow + 2..].trim().to_string());
-                    }
                 }
-                // "ops: N" — skip
             }
         } else {
-            // Flush previous entry.
             if let Some(e) = current.take() {
                 out.push(entry_to_observed(e));
             }
-            // Parse new header: "sym[ [mod]] (refcnt) flags"
-            if line.is_empty() {
-                continue;
+            if !line.is_empty() {
+                current = Some(parse_ef_line(line));
             }
-            current = Some(parse_ef_header(line));
         }
     }
     if let Some(e) = current.take() {
@@ -116,39 +106,62 @@ struct EfEntry {
     module: Option<String>,
     refcnt: Option<u32>,
     flags: String,
+    /// Trampoline address or symbol, from `tramp: X (...)`.
+    tramp_addr: Option<String>,
+    /// The ftrace_ops callback the kernel names, from `tramp: X (callback)` or
+    /// `ops: X (callback)`.
+    callback: Option<String>,
+    /// Function the trampoline calls, from `->sym`.
     tramp_sym: Option<String>,
     direct_targets: Vec<(String, bool)>, // (sym, is_jmp)
 }
 
-/// Parse `sym[ [mod]] (refcnt) flags`
-fn parse_ef_header(line: &str) -> EfEntry {
+/// Parse `sym[ [mod]] (refcnt) flags` plus any tab-separated `tramp:`/`ops:` fields.
+fn parse_ef_line(line: &str) -> EfEntry {
     let mut entry = EfEntry::default();
-    // Check for module: "sym [mod] (refcnt) flags"
-    if let Some(bracket) = line.find(" [") {
-        entry.sym = line[..bracket].to_string();
-        let rest = &line[bracket + 2..];
-        if let Some(close) = rest.find(']') {
-            entry.module = Some(rest[..close].to_string());
-            let after_mod = &rest[close + 1..].trim_start();
-            parse_ef_refcnt_flags(after_mod, &mut entry);
+    let mut fields = line.split('\t');
+    let head = fields.next().unwrap_or("").trim_end();
+
+    let (name, counts) = head.split_once(" (").unwrap_or((head, ""));
+    match name.split_once(" [") {
+        Some((sym, module)) => {
+            entry.sym = sym.to_string();
+            entry.module = Some(module.trim_end_matches(']').to_string());
         }
-    } else if let Some(paren) = line.find(" (") {
-        entry.sym = line[..paren].to_string();
-        let rest = &line[paren + 1..];
-        parse_ef_refcnt_flags(rest, &mut entry);
-    } else {
-        entry.sym = line.to_string();
+        None => entry.sym = name.to_string(),
+    }
+    if let Some((refcnt, flags)) = counts.split_once(')') {
+        entry.refcnt = refcnt.trim().parse().ok();
+        entry.flags = flags.trim().to_string();
+    }
+
+    for field in fields {
+        let field = field.trim();
+        let (detail, kind) = if let Some(d) = field.strip_prefix("tramp: ") {
+            (d, "tramp")
+        } else if let Some(d) = field.strip_prefix("ops: ") {
+            (d, "ops")
+        } else {
+            continue;
+        };
+        // "X (callback) ->tramp_func"; the callback can contain " [mod]" itself.
+        let (detail, arrow) = match detail.split_once(" ->") {
+            Some((d, a)) => (d, Some(a.trim().to_string())),
+            None => (detail, None),
+        };
+        let (addr, callback) = match detail.split_once(" (") {
+            Some((a, cb)) => (a, cb.strip_suffix(')').map(str::to_string)),
+            None => (detail, None),
+        };
+        if kind == "tramp" {
+            entry.tramp_addr = Some(addr.to_string());
+            entry.tramp_sym = arrow;
+        }
+        if entry.callback.is_none() {
+            entry.callback = callback;
+        }
     }
     entry
-}
-
-fn parse_ef_refcnt_flags(rest: &str, entry: &mut EfEntry) {
-    // rest = "(refcnt) flags"
-    if let Some(close) = rest.find(')') {
-        let refcnt_str = rest[1..close].trim();
-        entry.refcnt = refcnt_str.parse().ok();
-        entry.flags = rest[close + 1..].trim().to_string();
-    }
 }
 
 fn entry_to_observed(e: EfEntry) -> Observed {
@@ -167,6 +180,8 @@ fn entry_to_observed(e: EfEntry) -> Observed {
             "refcnt":  e.refcnt,
             "flags":   e.flags,
             "tramp":   e.tramp_sym,
+            "tramp_addr": e.tramp_addr,
+            "callback": e.callback,
             "direct":  direct,
         }),
     }
@@ -402,46 +417,77 @@ mod tests {
 
     // ── enabled_functions ────────────────────────────────────────────────
 
+    // The first two entries are from Debian 6.1 and Fedora 6.19 guests: a module's
+    // ftrace hook (its callback carries a module tag of its own) and a BPF LSM
+    // direct call. The `ops:` form (CALL_OPS kernels, mostly arm64) is built from
+    // the t_show format string.
     const EF_SAMPLE: &str = "\
-security_inode_permission (2) R I
-\ttramp: 0xffffffffc0a01000 (1) ->bpf_trampoline_6442502625
-\tops: 1
-\tdirect-->bpf_trampoline_6442502625
-do_sys_open [ext4] (1) D
-\tops: 1
+do_unlinkat (1)      \ttramp: 0xffffffffc049b000 (hgn_callback+0x0/0x5 [hgn_hook]) ->hgn_callback+0x0/0x5 [hgn_hook]
+bpf_lsm_file_open (1) R   D   M \ttramp: ftrace_regs_caller+0x0/0x61 (call_direct_funcs+0x0/0x20)
+\tdirect(jmp)-->bpf_trampoline_6442527655+0x0/0xed
+nft_do_chain [nf_tables] (1) R  \tops: kprobe_ftrace_ops+0x0/0xc0 (kprobe_ftrace_handler+0x0/0x1a0)
+vfs_read (2)    
 ";
 
     #[test]
-    fn ef_parses_two_entries() {
+    fn ef_parses_every_entry() {
         let obs = parse_enabled_functions(EF_SAMPLE);
-        assert_eq!(obs.len(), 2);
+        assert_eq!(obs.len(), 4);
     }
 
     #[test]
-    fn ef_first_entry_fields() {
+    fn ef_callback_module_is_not_the_function_module() {
         let obs = parse_enabled_functions(EF_SAMPLE);
         let o = &obs[0];
-        assert_eq!(
-            o.kernel_ref,
-            KernelRef::Function("security_inode_permission".into())
-        );
-        assert_eq!(o.raw["refcnt"], 2);
-        assert_eq!(o.raw["flags"], "R I");
-        assert_eq!(
-            o.raw["tramp"].as_str().unwrap(),
-            "bpf_trampoline_6442502625"
-        );
-        let direct = o.raw["direct"].as_array().unwrap();
-        assert_eq!(direct.len(), 1);
-        assert_eq!(direct[0]["target"], "bpf_trampoline_6442502625");
-        assert_eq!(direct[0]["jmp"], false);
+        assert_eq!(o.kernel_ref, KernelRef::Function("do_unlinkat".into()));
+        assert_eq!(o.raw["module"], serde_json::Value::Null);
+        assert_eq!(o.raw["refcnt"], 1);
+        assert_eq!(o.raw["flags"], "");
+        assert_eq!(o.raw["tramp_addr"], "0xffffffffc049b000");
+        assert_eq!(o.raw["callback"], "hgn_callback+0x0/0x5 [hgn_hook]");
+        assert_eq!(o.raw["tramp"], "hgn_callback+0x0/0x5 [hgn_hook]");
     }
 
     #[test]
-    fn ef_second_entry_has_module() {
+    fn ef_direct_call() {
         let obs = parse_enabled_functions(EF_SAMPLE);
-        assert_eq!(obs[1].raw["module"], "ext4");
-        assert_eq!(obs[1].raw["flags"], "D");
+        let o = &obs[1];
+        assert_eq!(o.raw["flags"], "R   D   M");
+        assert_eq!(o.raw["callback"], "call_direct_funcs+0x0/0x20");
+        assert_eq!(o.raw["tramp"], serde_json::Value::Null);
+        let direct = o.raw["direct"].as_array().unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0]["target"], "bpf_trampoline_6442527655+0x0/0xed");
+        assert_eq!(direct[0]["jmp"], true);
+    }
+
+    #[test]
+    fn ef_module_function_with_ops() {
+        let obs = parse_enabled_functions(EF_SAMPLE);
+        assert_eq!(
+            obs[2].kernel_ref,
+            KernelRef::Function("nft_do_chain".into())
+        );
+        assert_eq!(obs[2].raw["module"], "nf_tables");
+        assert_eq!(obs[2].raw["callback"], "kprobe_ftrace_handler+0x0/0x1a0");
+        assert_eq!(obs[3].raw["refcnt"], 2);
+    }
+
+    #[test]
+    fn ef_never_panics_on_odd_lines() {
+        for line in [
+            "(",
+            ")",
+            " (",
+            "x ()",
+            "x (1)\ttramp: ERROR!",
+            "x [m",
+            "\t",
+            "x (1)\tops: (",
+            "a [b] (",
+        ] {
+            parse_enabled_functions(line);
+        }
     }
 
     // ── dynamic_events ───────────────────────────────────────────────────
