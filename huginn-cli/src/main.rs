@@ -240,6 +240,9 @@ fn run_explain(id: String, report_path: Option<PathBuf>) -> Result<ExitCode> {
         println!("attach_point: {ap}");
     }
     println!("verdict:      {:?}", hook.verdict);
+    if let Some(why) = hook.props.get("inconsistency").and_then(|v| v.as_str()) {
+        println!("  because:    {why}");
+    }
     if !hook.flags.is_empty() {
         let flags: Vec<_> = hook.flags.iter().map(|f| format!("{f:?}")).collect();
         println!("flags:        {}", flags.join(", "));

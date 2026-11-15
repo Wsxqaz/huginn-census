@@ -22,6 +22,17 @@
 //! - **A seen, C not seen** — normal for pinned progs or progs held by the
 //!   kernel itself.  The `Orphan` flag (set by attribution) covers this case.
 //!
+//! For `Kprobe` hooks:
+//! - **trace kprobe without a kernel kprobe** — every `p:`/`r:` event in
+//!   tracefs `dynamic_events` (the `dyn_event_list`) registers a kprobe in
+//!   `kprobe_table` when it is created, even while disabled, and that table is
+//!   what `kprobes/list` prints. A trace kprobe whose function has fewer
+//!   entries of its type in `kprobes/list` was hidden from one of the two
+//!   lists. → `Inconsistent`. The reverse is normal: BPF perf kprobes and
+//!   modules calling `register_kprobe` never appear in `dynamic_events`.
+//!   Probes on a module symbol (`mod:sym`) are skipped, because they stay
+//!   unregistered until the module loads. fprobes use ftrace, not kprobes.
+//!
 //! # NotFiring / heartbeat
 //! A BPF prog with `run_cnt == 0` and `run_time_ns == 0` has never been
 //! triggered since it was loaded.  This may indicate a misconfigured hook or
@@ -47,14 +58,52 @@ pub struct ScanMeta {
     /// A group in `ran_groups` but not here ran cleanly but found nothing
     /// (e.g. group B when JIT is off).
     pub groups_with_obs: HashSet<SourceGroup>,
+    /// Collectors (by name) that returned `Ok`, for checks between sources that
+    /// share a group.
+    pub ran_sources: HashSet<String>,
 }
+
+const DYNAMIC_EVENTS: &str = "tracefs_dynamic_events";
+const KPROBES_LIST: &str = "tracefs_kprobes_list";
 
 /// Apply consistency checks to one hook.
 pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
     if matches!(hook.class, HookClass::BpfProg | HookClass::BpfLink) {
         check_bpf_visibility(hook, meta);
     }
+    if hook.class == HookClass::Kprobe {
+        check_kprobe_table(hook, meta);
+    }
     check_not_firing(hook);
+}
+
+fn check_kprobe_table(hook: &mut Hook, meta: &ScanMeta) {
+    if !meta.ran_sources.contains(DYNAMIC_EVENTS) || !meta.ran_sources.contains(KPROBES_LIST) {
+        return;
+    }
+    let count = |source: &str, field: &str, kind: &str| {
+        hook.observations
+            .iter()
+            .filter(|o| o.source == source)
+            .filter(|o| o.raw.get(field).and_then(|v| v.as_str()) == Some(kind))
+            .filter(|o| o.raw.get("module").is_none_or(|m| m.is_null()))
+            .count()
+    };
+    let mut missing = Vec::new();
+    for kind in ["kprobe", "kretprobe"] {
+        let traced = count(DYNAMIC_EVENTS, "kind", kind);
+        let registered = count(KPROBES_LIST, "type", kind);
+        if traced > registered {
+            missing.push(format!(
+                "{traced} {kind} in dynamic_events, {registered} in kprobes/list"
+            ));
+        }
+    }
+    if !missing.is_empty() {
+        hook.verdict = Verdict::Inconsistent;
+        hook.props
+            .insert("inconsistency".into(), missing.join("; ").into());
+    }
 }
 
 fn check_bpf_visibility(hook: &mut Hook, meta: &ScanMeta) {
@@ -114,7 +163,76 @@ mod tests {
         ScanMeta {
             ran_groups: ran.iter().copied().collect(),
             groups_with_obs: with_obs.iter().copied().collect(),
+            ran_sources: [DYNAMIC_EVENTS, KPROBES_LIST]
+                .into_iter()
+                .map(String::from)
+                .collect(),
         }
+    }
+
+    fn kprobe_hook(obs: &[(&str, serde_json::Value)]) -> crate::model::Hook {
+        let mut h = hook_with_groups(&[]);
+        h.class = HookClass::Kprobe;
+        h.kernel_ref = KernelRef::Function("do_unlinkat".into());
+        h.observations = obs
+            .iter()
+            .map(|(source, raw)| Observation {
+                source: source.to_string(),
+                group: SourceGroup::Other,
+                raw: raw.clone(),
+            })
+            .collect();
+        h
+    }
+
+    fn traced(kind: &str) -> (&'static str, serde_json::Value) {
+        (DYNAMIC_EVENTS, json!({"kind": kind, "module": null}))
+    }
+
+    fn registered(kind: &str) -> (&'static str, serde_json::Value) {
+        (KPROBES_LIST, json!({"type": kind, "module": null}))
+    }
+
+    #[test]
+    fn trace_kprobe_in_kprobe_table_is_consistent() {
+        // A BPF perf kprobe on the same function adds a table entry with no trace event.
+        let mut h = kprobe_hook(&[traced("kprobe"), registered("kprobe"), registered("kprobe")]);
+        check_hook(&mut h, &meta(&[SourceGroup::Other], &[SourceGroup::Other]));
+        assert_eq!(h.verdict, Verdict::Unexplained);
+        assert!(!h.props.contains_key("inconsistency"));
+    }
+
+    #[test]
+    fn trace_kprobe_missing_from_kprobe_table_is_inconsistent() {
+        let mut h = kprobe_hook(&[traced("kprobe"), traced("kretprobe"), registered("kprobe")]);
+        check_hook(&mut h, &meta(&[SourceGroup::Other], &[SourceGroup::Other]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.props["inconsistency"],
+            "1 kretprobe in dynamic_events, 0 in kprobes/list"
+        );
+    }
+
+    #[test]
+    fn kprobe_check_needs_both_sources() {
+        let mut h = kprobe_hook(&[traced("kprobe")]);
+        let mut m = meta(&[SourceGroup::Other], &[SourceGroup::Other]);
+        m.ran_sources.remove(KPROBES_LIST);
+        check_hook(&mut h, &m);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+
+    #[test]
+    fn module_kprobe_and_fprobe_are_not_checked() {
+        let mut h = kprobe_hook(&[
+            (
+                DYNAMIC_EVENTS,
+                json!({"kind": "kprobe", "module": "nf_tables"}),
+            ),
+            (DYNAMIC_EVENTS, json!({"kind": "fprobe", "module": null})),
+        ]);
+        check_hook(&mut h, &meta(&[SourceGroup::Other], &[SourceGroup::Other]));
+        assert_eq!(h.verdict, Verdict::Unexplained);
     }
 
     fn hook_with_groups(groups: &[(SourceGroup, serde_json::Value)]) -> crate::model::Hook {

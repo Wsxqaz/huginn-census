@@ -231,35 +231,39 @@ fn parse_dynevent_line(line: &str) -> Option<Observed> {
     let event_path = &spec_rest[colon + 1..]; // "group/event"
     let (group, event) = event_path.split_once('/')?;
 
-    // Target is the first token of args (sym+off, 0xaddr, /file:0xoff)
+    // Target is the first token of args (sym+off, mod:sym+off, 0xaddr, /file:0xoff)
     let target = args.split_whitespace().next().unwrap_or("").to_string();
 
-    // For kprobes: determine if the target is an address or symbol
+    // Uprobe targets are always a path; `mod:sym` is a kprobe on a module symbol.
+    let is_uprobe = target.starts_with('/');
     let is_addr = target.starts_with("0x");
-    let is_uprobe = kind == "kprobe" && target.starts_with('/')
-        || target.starts_with("r:")
-        || (target.contains(':') && !target.contains('+'));
+    let sym_mod = target
+        .split_once('+')
+        .map(|(s, _)| s)
+        .unwrap_or(&target)
+        .trim_end_matches("%return");
+    let (module, sym) = match sym_mod.split_once(':') {
+        Some((m, s)) if !is_uprobe => (Some(m), s),
+        _ => (None, sym_mod),
+    };
 
-    let (hook_class, kernel_ref) = if is_uprobe || target.starts_with('/') {
+    let (hook_class, kernel_ref) = if is_uprobe {
         (
             HookClass::Uprobe,
             KernelRef::Other(format!("{group}/{event}")),
         )
+    } else if is_addr || sym.is_empty() {
+        (
+            HookClass::Kprobe,
+            KernelRef::Other(format!("{group}/{event}")),
+        )
     } else {
-        // Strip offset suffix from sym (e.g. "do_sys_open+0x10" → "do_sys_open")
-        let sym = target
-            .split_once('+')
-            .map(|(s, _)| s)
-            .unwrap_or(&target)
-            .trim_end_matches("%return");
-        if is_addr || sym.is_empty() {
-            (
-                HookClass::Kprobe,
-                KernelRef::Other(format!("{group}/{event}")),
-            )
-        } else {
-            (HookClass::Kprobe, KernelRef::Function(sym.to_string()))
-        }
+        // Same key as kprobes/list (`sym [mod]`), so the two views merge.
+        let key = match module {
+            Some(m) => format!("{sym} [{m}]"),
+            None => sym.to_string(),
+        };
+        (HookClass::Kprobe, KernelRef::Function(key))
     };
 
     Some(Observed {
@@ -271,6 +275,7 @@ fn parse_dynevent_line(line: &str) -> Option<Observed> {
             "group":  group,
             "event":  event,
             "target": target,
+            "module": module,
             "args":   args,
         }),
     })
@@ -446,12 +451,31 @@ p:probe/vfs_read vfs_read
 r4:probe/vfs_read_ret vfs_read+0x0
 f:fprobes/security_file_open security_file_open
 p:uprobes/open /usr/bin/bash:0x00042000
+p:hgn/nft nf_tables:nft_do_chain
+p:hgn/abs 0x00000000a1b2c3d4
 ";
 
     #[test]
-    fn de_parses_four_events() {
+    fn de_module_kprobe_keys_like_kprobes_list() {
         let obs = parse_dynamic_events(DE_SAMPLE);
-        assert_eq!(obs.len(), 4);
+        assert_eq!(obs[4].class, HookClass::Kprobe);
+        assert_eq!(
+            obs[4].kernel_ref,
+            KernelRef::Function("nft_do_chain [nf_tables]".into())
+        );
+        assert_eq!(obs[4].raw["module"], "nf_tables");
+    }
+
+    #[test]
+    fn de_address_kprobe_keyed_by_event() {
+        let obs = parse_dynamic_events(DE_SAMPLE);
+        assert_eq!(obs[5].kernel_ref, KernelRef::Other("hgn/abs".into()));
+    }
+
+    #[test]
+    fn de_parses_all_events() {
+        let obs = parse_dynamic_events(DE_SAMPLE);
+        assert_eq!(obs.len(), 6);
     }
 
     #[test]

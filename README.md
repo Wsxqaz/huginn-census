@@ -101,10 +101,17 @@ reach: through a process, an open namespace fd, or a bind mount under
 container's `inet filter input` never merges with the host's. Built-in hooks
 such as SELinux's are one hook, with an observation per namespace.
 
-**Groups column.** The groups (A, B, C, E) exist only for BPF, the one hook
-type huginn can currently see through independent kernel structures. A dash
-means the collector has no second view to be checked against yet, so
-`Inconsistent` can't apply to those hooks.
+**Kprobes.** The two kprobe sources read different kernel lists. Every trace
+kprobe in `dynamic_events` registers a kernel kprobe when it is created, even
+while disabled, so it must also appear in `kprobes/list`. One that doesn't is
+`Inconsistent` (`huginn explain` gives the counts). The reverse is normal: BPF
+and module kprobes never appear in `dynamic_events`. Probes on module symbols
+(`mod:sym`) are not checked, because they stay unregistered until the module
+loads.
+
+**Groups column.** The groups (A, B, C, E) exist only for BPF. A dash means the
+collector has no independent view from another group. Apart from the kprobe
+check above, `Inconsistent` can't apply to those hooks yet.
 
 **Read-only.** huginn does not load BPF programs, add probes, write to kernel
 interfaces, or load modules. Querying netfilter hooks would make the kernel

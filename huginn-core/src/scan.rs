@@ -20,6 +20,7 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     let mut skipped = Vec::new();
     let mut ran_groups: HashSet<SourceGroup> = HashSet::new();
     let mut groups_with_obs: HashSet<SourceGroup> = HashSet::new();
+    let mut ran_sources: HashSet<String> = HashSet::new();
 
     for collector in collectors {
         let observed = match collector.collect_with_gaps() {
@@ -46,6 +47,7 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         };
 
         ran_groups.insert(collector.group());
+        ran_sources.insert(collector.name().to_string());
         if !observed.is_empty() {
             groups_with_obs.insert(collector.group());
         }
@@ -79,6 +81,7 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     let meta = ScanMeta {
         ran_groups,
         groups_with_obs,
+        ran_sources,
     };
     for hook in hooks.values_mut() {
         attribution::attribute_hook(hook);
