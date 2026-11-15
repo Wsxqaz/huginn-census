@@ -335,6 +335,10 @@ impl Collector for NfnetlinkHooks {
         SourceGroup::Other
     }
     fn collect(&self) -> Result<Vec<Observed>, CollectError> {
+        self.collect_with_gaps().map(|(observed, _)| observed)
+    }
+
+    fn collect_with_gaps(&self) -> Result<(Vec<Observed>, Vec<String>), CollectError> {
         let fd = match nl_open() {
             Ok(f) => f,
             Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
@@ -346,17 +350,18 @@ impl Collector for NfnetlinkHooks {
         };
 
         let mut out = Vec::new();
+        let mut gaps = Vec::new();
+        let mut answered = 0usize;
         let mut seq: u32 = 1;
 
         for &(family, family_name, hook_count) in FAMILIES {
             for hooknum in 0..hook_count {
+                let query = format!("{family_name}/{}", hooknum_name(family_name, hooknum));
                 let msg = build_hook_get(family, hooknum, seq);
                 if let Err(e) = nl_send(fd, &msg) {
-                    unsafe { libc::close(fd) };
-                    return Err(CollectError::Skipped(format!(
-                        "nfnetlink_hooks: send errno {}",
-                        e.raw_os_error().unwrap_or(-1)
-                    )));
+                    gaps.push(format!("{query}: send: {e}"));
+                    seq += 1;
+                    continue;
                 }
 
                 let msgs = match nl_recv_dump(fd, seq) {
@@ -370,22 +375,21 @@ impl Collector for NfnetlinkHooks {
                             "nfnetlink_hooks: EPERM on recv (need CAP_NET_ADMIN)".into(),
                         ));
                     }
-                    Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
-                        // CONFIG_NETFILTER not compiled in
+                    Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) && answered == 0 => {
                         unsafe { libc::close(fd) };
                         return Err(CollectError::Skipped(
-                            "nfnetlink_hooks: EOPNOTSUPP (kernel lacks CONFIG_NETFILTER)".into(),
+                            "nfnetlink_hooks: EOPNOTSUPP (kernel lacks nfnetlink_hook)".into(),
                         ));
                     }
+                    // The kernel can reject one (family, hook) pair and still answer the
+                    // rest; keep the rest and report the hole.
                     Err(e) => {
-                        // Unexpected error — abort the whole collector.
-                        unsafe { libc::close(fd) };
-                        return Err(CollectError::Skipped(format!(
-                            "nfnetlink_hooks: recv errno {}",
-                            e.raw_os_error().unwrap_or(-1)
-                        )));
+                        gaps.push(format!("{query}: {e}"));
+                        seq += 1;
+                        continue;
                     }
                 };
+                answered += 1;
                 seq += 1;
 
                 for raw_msg in &msgs {
@@ -436,7 +440,21 @@ impl Collector for NfnetlinkHooks {
         }
 
         unsafe { libc::close(fd) };
-        Ok(out)
+        if answered == 0 {
+            // nfnetlink answers EINVAL for a subsystem it cannot find or auto-load.
+            if !gaps.is_empty() && gaps.iter().all(|g| g.ends_with("(os error 22)")) {
+                return Err(CollectError::Skipped(
+                    "nfnetlink_hooks: kernel has no nfnetlink hook subsystem \
+                     (CONFIG_NETFILTER_NETLINK_HOOK not built)"
+                        .into(),
+                ));
+            }
+            return Err(CollectError::Skipped(format!(
+                "nfnetlink_hooks: every query failed: {}",
+                gaps.join("; ")
+            )));
+        }
+        Ok((out, gaps))
     }
 }
 

@@ -22,8 +22,15 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     let mut groups_with_obs: HashSet<SourceGroup> = HashSet::new();
 
     for collector in collectors {
-        let observed = match collector.collect() {
-            Ok(observed) => observed,
+        let observed = match collector.collect_with_gaps() {
+            Ok((observed, gaps)) => {
+                skipped.extend(gaps.into_iter().map(|reason| SkippedCheck {
+                    collector: collector.name().to_string(),
+                    reason,
+                    partial: true,
+                }));
+                observed
+            }
             Err(e) => {
                 let reason = match e {
                     CollectError::Skipped(reason) => reason,
@@ -32,6 +39,7 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
                 skipped.push(SkippedCheck {
                     collector: collector.name().to_string(),
                     reason,
+                    partial: false,
                 });
                 continue;
             }
@@ -186,7 +194,8 @@ mod tests {
             report.skipped,
             vec![SkippedCheck {
                 collector: "tracefs".into(),
-                reason: "tracefs not mounted".into()
+                reason: "tracefs not mounted".into(),
+                partial: false,
             }]
         );
     }

@@ -136,7 +136,8 @@ fn print_summary(report: &Report) {
     if !report.skipped.is_empty() {
         println!("{} checks skipped:", report.skipped.len());
         for s in &report.skipped {
-            println!("  {}: {}", s.collector, s.reason);
+            let part = if s.partial { " (partial)" } else { "" };
+            println!("  {}{part}: {}", s.collector, s.reason);
         }
     }
 }

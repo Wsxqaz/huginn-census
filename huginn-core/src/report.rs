@@ -17,6 +17,10 @@ pub struct HostInfo {
 pub struct SkippedCheck {
     pub collector: String,
     pub reason: String,
+    /// The collector ran and its results are in the report, but this part of its
+    /// source could not be read.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

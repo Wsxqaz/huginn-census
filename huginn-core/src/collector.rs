@@ -26,4 +26,11 @@ pub trait Collector {
     fn name(&self) -> &'static str;
     fn group(&self) -> SourceGroup;
     fn collect(&self) -> Result<Vec<Observed>, CollectError>;
+
+    /// Like [`Collector::collect`], plus the parts of the source that could not be read.
+    /// Override when a collector can fail partway and still return useful results;
+    /// each gap is reported so a partial read is never mistaken for a complete one.
+    fn collect_with_gaps(&self) -> Result<(Vec<Observed>, Vec<String>), CollectError> {
+        self.collect().map(|observed| (observed, Vec::new()))
+    }
 }

@@ -284,7 +284,7 @@ fn parse_dynevent_line(line: &str) -> Option<Observed> {
 /// read-only files).  It includes BPF perf_event kprobes that do not appear
 /// in `dynamic_events`, making it a separate source.
 ///
-/// Format: `addr  k|r  sym+0xoff  [mod] [GONE][DISABLED][OPTIMIZED][FTRACE]`
+/// Format: `addr  k|r  sym+0xoff  [mod]  [GONE][DISABLED][OPTIMIZED][FTRACE]`
 pub struct KprobesList;
 
 impl Collector for KprobesList {
@@ -295,31 +295,17 @@ impl Collector for KprobesList {
         SourceGroup::Other
     }
     fn collect(&self) -> Result<Vec<Observed>, CollectError> {
-        // kprobes/list is under debugfs, not tracefs.
-        let text = match fs::read_to_string("/sys/kernel/debug/tracing/kprobes/list") {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(CollectError::Skipped(
-                    "kprobes/list: permission denied (need root)".into(),
-                ));
+        // kprobes/list lives at the debugfs root, not under tracing/.
+        let path = "/sys/kernel/debug/kprobes/list";
+        let text = fs::read_to_string(path).map_err(|e| match e.kind() {
+            io::ErrorKind::PermissionDenied => {
+                CollectError::Skipped(format!("{path}: permission denied (need root)"))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // Fallback: try under tracefs
-                match fs::read_to_string("/sys/kernel/tracing/kprobes/list") {
-                    Ok(t) => t,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        return Err(CollectError::Skipped("kprobes/list: not found".into()));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                        return Err(CollectError::Skipped(
-                            "kprobes/list: permission denied (need root)".into(),
-                        ));
-                    }
-                    Err(e) => return Err(CollectError::Failed(e)),
-                }
+            io::ErrorKind::NotFound => {
+                CollectError::Skipped(format!("{path}: not found (debugfs not mounted?)"))
             }
-            Err(e) => return Err(CollectError::Failed(e)),
-        };
+            _ => CollectError::Failed(e),
+        })?;
         Ok(parse_kprobes_list(&text))
     }
 }
@@ -331,30 +317,37 @@ pub(crate) fn parse_kprobes_list(text: &str) -> Vec<Observed> {
         .collect()
 }
 
+const KPROBE_FLAGS: &[&str] = &["GONE", "DISABLED", "OPTIMIZED", "FTRACE"];
+
+/// Split `[DISABLED][FTRACE]` into its flag names; None if the token is not flags.
+fn parse_kprobe_flags(tok: &str) -> Option<Vec<String>> {
+    let inner = tok.strip_prefix('[')?.strip_suffix(']')?;
+    let names: Vec<String> = inner.split("][").map(str::to_string).collect();
+    names
+        .iter()
+        .all(|n| KPROBE_FLAGS.contains(&n.as_str()))
+        .then_some(names)
+}
+
 /// Parse one line of `kprobes/list`:
-/// `addr  k|r  sym+0xoff  [mod] [GONE][DISABLED][OPTIMIZED][FTRACE]`
+/// `addr  k|r  sym+0xoff  [mod]  [GONE][DISABLED][OPTIMIZED][FTRACE]`
 fn parse_kprobes_list_line(line: &str) -> Option<Observed> {
     let mut parts = line.split_whitespace();
     let addr = parts.next()?; // hex address (zeroed without root)
     let probe_type = parts.next()?; // "k" or "r"
     let sym_off = parts.next()?; // "sym+0xoff" or just "sym"
 
-    // Collect remaining tokens: optional [mod] and state flags
-    let rest: Vec<&str> = parts.collect();
-
-    // Module is the token before flag tokens (flags start with uppercase or [)
-    let (module, flags): (Option<String>, Vec<String>) = {
-        let mut mod_name: Option<String> = None;
-        let mut flag_list: Vec<String> = Vec::new();
-        for tok in &rest {
-            if tok.starts_with(|c: char| c.is_ascii_uppercase()) {
-                flag_list.push(tok.to_string());
-            } else if !tok.is_empty() && mod_name.is_none() {
-                mod_name = Some(tok.to_string());
-            }
+    // Remaining tokens: an optional module name, then state flags printed as
+    // concatenated brackets, e.g. `[DISABLED][FTRACE]` (kernel/kprobes.c report_probe).
+    let mut module: Option<String> = None;
+    let mut flags: Vec<String> = Vec::new();
+    for tok in parts {
+        if let Some(parsed) = parse_kprobe_flags(tok) {
+            flags.extend(parsed);
+        } else if module.is_none() {
+            module = Some(tok.trim_matches(|c| c == '[' || c == ']').to_string());
         }
-        (mod_name, flag_list)
-    };
+    }
 
     // Sym is the part before '+'
     let sym = sym_off.split_once('+').map(|(s, _)| s).unwrap_or(sym_off);
@@ -494,11 +487,12 @@ p:uprobes/open /usr/bin/bash:0x00042000
 
     // ── kprobes/list ─────────────────────────────────────────────────────
 
+    // Lines as printed by Debian 6.1 and Fedora 6.19 guests, plus module and multi-flag forms.
     const KL_SAMPLE: &str = "\
-0xffffffffc06a0000  k  do_sys_open+0x0
-0xffffffffc06b0000  r  vfs_read+0x0  OPTIMIZED
-0x0000000000000000  k  nf_hook_slow+0x0  nf_tables  FTRACE
-0xffffffffc06c0000  k  kmalloc+0x0  GONE
+ffffffffaa9618f0  k  do_unlinkat+0x0    [FTRACE]
+ffffffff8628d314  r  vfs_read+0x4    [OPTIMIZED]
+ffffffffc06c0000  k  nf_hook_slow+0x0  nf_tables  [DISABLED][FTRACE]
+ffffffffc06d0000  k  kmalloc+0x0    [GONE]
 ";
 
     #[test]
@@ -512,8 +506,10 @@ p:uprobes/open /usr/bin/bash:0x00042000
         let obs = parse_kprobes_list(KL_SAMPLE);
         assert_eq!(obs[0].class, HookClass::Kprobe);
         assert_eq!(obs[0].raw["type"], "kprobe");
-        assert_eq!(obs[0].raw["sym"], "do_sys_open");
-        assert_eq!(obs[0].raw["optimized"], false);
+        assert_eq!(obs[0].raw["sym"], "do_unlinkat");
+        assert_eq!(obs[0].raw["ftrace"], true);
+        assert_eq!(obs[0].raw["module"], serde_json::Value::Null);
+        assert_eq!(obs[0].kernel_ref, KernelRef::Function("do_unlinkat".into()));
     }
 
     #[test]
@@ -528,6 +524,7 @@ p:uprobes/open /usr/bin/bash:0x00042000
         let obs = parse_kprobes_list(KL_SAMPLE);
         assert_eq!(obs[2].raw["module"], "nf_tables");
         assert_eq!(obs[2].raw["ftrace"], true);
+        assert_eq!(obs[2].raw["disabled"], true);
         // sym [mod] form in kernel_ref
         assert_eq!(
             obs[2].kernel_ref,
