@@ -1,1 +1,16 @@
-{}
+{
+  "hooks": [
+    {
+      "desc": "AppArmor's hooks, read from security_hook_heads (6.1)",
+      "only_distros": ["debian12"],
+      "match": {"class": "lsm", "ref_kind": "other", "ref_value": "lsm:apparmor"},
+      "expect": {"sources_include": ["kmem_lsm"], "observations_include": [{"lsm": "apparmor"}], "verdict_in": ["unexplained"]}
+    },
+    {
+      "desc": "SELinux's hooks, read from the static call table (6.12+)",
+      "only_distros": ["fedora44"],
+      "match": {"class": "lsm", "ref_kind": "other", "ref_value": "lsm:selinux"},
+      "expect": {"sources_include": ["kmem_lsm"], "observations_include": [{"lsm": "selinux"}], "verdict_in": ["unexplained"]}
+    }
+  ]
+}

@@ -74,6 +74,7 @@ CORE_COLLECTORS = [
     "sys_livepatch",
     "kmem_livepatch",
     "kmem_tracepoints",
+    "kmem_lsm",
 ]
 
 
@@ -354,7 +355,7 @@ def hook_problems(hook: dict, expect: dict) -> list[str]:
     return probs
 
 
-def check_report(report: dict, expect: dict, allowed_skips: dict[str, str]) -> list[str]:
+def check_report(report: dict, expect: dict, allowed_skips: dict[str, str], distro: str) -> list[str]:
     failures = []
     skipped = {s["collector"]: s["reason"] for s in report["skipped"] if not s.get("partial")}
     for name, reason in skipped.items():
@@ -374,6 +375,8 @@ def check_report(report: dict, expect: dict, allowed_skips: dict[str, str]) -> l
             if h["verdict"] == v:
                 failures.append(f"{h['id']} {h['class']} {h['kernel_ref']} has verdict {v}")
     for want in expect.get("hooks", []):
+        if distro not in want.get("only_distros", [distro]):
+            continue
         candidates = [h for h in report["hooks"] if hook_matches(h, want["match"])]
         if not candidates:
             failures.append(f"{want['desc']}: no hook matches {want['match']}")
@@ -417,7 +420,7 @@ def run_scenario(distro: str, scenario: str, stage: Path, outdir: Path, keep: bo
         for name in ("report.json", "summary.txt", "dmesg.txt", "kernel.txt"):
             guest.get(f"/tmp/{name}", out / name)
         report = json.loads((out / "report.json").read_text())
-        failures = check_report(report, expect, DISTROS[distro].get("allowed_skips", {}))
+        failures = check_report(report, expect, DISTROS[distro].get("allowed_skips", {}), distro)
         if loaded:
             failures.append(f"scan loaded kernel modules: {', '.join(loaded)}")
         return label, failures

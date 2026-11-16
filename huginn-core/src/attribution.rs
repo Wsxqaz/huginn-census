@@ -231,8 +231,8 @@ fn attribute_module(hook: &mut Hook) {
     hook.owner = Some(owner);
 }
 
-/// An ftrace callback, netfilter hook function, kprobe handler, tracepoint probe
-/// or livepatch that lives in a loadable module belongs to that module. Code in the core kernel (kprobe, BPF, livepatch
+/// An ftrace callback, netfilter hook function, kprobe handler, tracepoint probe,
+/// LSM hook or livepatch that lives in a loadable module belongs to that module. Code in the core kernel (kprobe, BPF, livepatch
 /// dispatchers) and generated code say nothing about the owner, so they are left
 /// alone, as are nft chains and BPF programs, whose rules come from elsewhere.
 /// Returns false if no such code is in a module.
@@ -263,6 +263,16 @@ fn attribute_code_modules(hook: &mut Hook) -> bool {
         .flat_map(|f| from("kmem_kprobes", f))
         .collect(),
         (HookClass::Tracepoint, _) => from("kmem_tracepoints", "/probe_ref/module"),
+        (HookClass::Lsm, _) => hook
+            .observations
+            .iter()
+            .filter(|o| o.source == "kmem_lsm")
+            .filter_map(|o| o.raw["slots"].as_array())
+            .flatten()
+            .flat_map(|s| [&s["func_ref"]["module"], &s["static_call_ref"]["module"]])
+            .filter_map(|m| m.as_str())
+            .map(str::to_string)
+            .collect(),
         // A livepatch is its own module.
         (HookClass::Livepatch, KernelRef::Module(name)) => vec![name.clone()],
         _ => return false,

@@ -78,6 +78,16 @@
 //! - a probe or static call target that kallsyms can't name → `Inconsistent`
 //!   and `Flag::UnbackedCode`.
 //!
+//! For `Lsm` hooks, `kmem_lsm` (the LSM hook tables, one observation per LSM):
+//! - LSMs are built in and register at boot, so a hook function in a loadable
+//!   module → `Inconsistent`.
+//! - 6.12+: a slot whose static call doesn't target the function of the LSM
+//!   that claimed it, or an unclaimed slot that is active or has a target →
+//!   `Inconsistent`. Older kernels: an entry on a hook list it doesn't point
+//!   back at → `Inconsistent`.
+//! - a hook function or static call target kallsyms can't name →
+//!   `Inconsistent` and `Flag::UnbackedCode`.
+//!
 //! # NotFiring / heartbeat
 //! A BPF prog with `run_cnt == 0` and `run_time_ns == 0` has never been
 //! triggered since it was loaded.  This may indicate a misconfigured hook or
@@ -123,8 +133,11 @@ const FTRACE_OPS: &str = "kmem_ftrace_ops";
 const NFNETLINK: &str = "nfnetlink_hooks";
 const NF_MEMORY: &str = "kmem_nf_hooks";
 const KPROBES_MEMORY: &str = "kmem_kprobes";
+/// Pseudo-modules kallsyms files generated code under.
+const GENERATED: &[&str] = &["bpf", "__builtin__ftrace", "__builtin__kprobes"];
 const LIVEPATCH_VIEWS: &[&str] = &["sys_livepatch", "kmem_livepatch"];
 const TRACEPOINTS: &str = "kmem_tracepoints";
+const LSM: &str = "kmem_lsm";
 
 /// True if an enabled ftrace_ops patches every function. Computed over all hooks
 /// before the per-hook checks.
@@ -198,6 +211,18 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
                 TRACEPOINTS,
                 &[("static_call", "static_call_ref")],
                 "static call target",
+            );
+        }
+        HookClass::Lsm => {
+            check_lsm_slots(hook);
+            check_code(
+                hook,
+                LSM,
+                &[
+                    ("/slots/*/func", "/slots/*/func_ref"),
+                    ("/slots/*/static_call", "/slots/*/static_call_ref"),
+                ],
+                "LSM hook function",
             );
         }
         _ => {}
@@ -340,6 +365,53 @@ fn check_tracepoint_call(hook: &mut Hook) {
             o.raw["static_call_expected"].as_str().unwrap_or("?"),
         );
         mark_inconsistent(hook, why);
+    }
+}
+
+fn check_lsm_slots(hook: &mut Hook) {
+    let mut why = Vec::new();
+    for o in hook.observations.iter().filter(|o| o.source == LSM) {
+        let lsm = o.raw["lsm"].as_str().unwrap_or("?");
+        for s in o.raw["slots"].as_array().into_iter().flatten() {
+            let at = format!(
+                "{} slot {}",
+                s["hook"].as_str().unwrap_or("?"),
+                s["slot"].as_u64().unwrap_or(0)
+            );
+            let func = s["func"].as_str().unwrap_or("?");
+            let call = s["static_call"].as_str().unwrap_or("nothing");
+            if s["func_ref"]["backing"] == "kallsyms"
+                && let Some(m) = s["func_ref"]["module"].as_str()
+                && !GENERATED.contains(&m)
+            {
+                why.push(format!(
+                    "{at}: {lsm} hook {func} is in module {m}, but LSMs are built in"
+                ));
+            }
+            if s["static_call_matches"].as_bool() == Some(false) {
+                why.push(match s["func"].as_str() {
+                    Some(f) => {
+                        format!("{at}: static call jumps to {call}, but {lsm} registered {f}")
+                    }
+                    None => format!(
+                        "{at}: no LSM claims it, but it is {} and jumps to {call}",
+                        if s["active"].as_bool() == Some(true) {
+                            "active"
+                        } else {
+                            "inactive"
+                        }
+                    ),
+                });
+            }
+            if s["head_matches"].as_bool() == Some(false) {
+                why.push(format!(
+                    "{at}: {lsm} entry {func} is on this hook's list but points at another"
+                ));
+            }
+        }
+    }
+    for w in why {
+        mark_inconsistent(hook, w);
     }
 }
 
@@ -490,6 +562,8 @@ fn check_not_firing(hook: &mut Hook) {
 mod tests {
     use super::*;
     use crate::model::{HookClass, KernelRef, Observation, Verdict};
+
+    const UNCLAIMED_LSM: &str = "unclaimed";
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -871,6 +945,63 @@ mod tests {
         assert_eq!(
             h.flags,
             vec![Flag::UnbackedCode("hgn_hijack [hgn_hook]".into())]
+        );
+    }
+
+    fn lsm(lsm: &str, slots: serde_json::Value) -> crate::model::Hook {
+        hook_of(
+            HookClass::Lsm,
+            &[(LSM, json!({"lsm": lsm, "slots": slots}))],
+        )
+    }
+
+    #[test]
+    fn lsm_hooks_built_in_and_matching_are_consistent() {
+        let mut h = lsm(
+            "selinux",
+            json!([{"hook": "file_open", "slot": 0, "func": "selinux_file_open",
+                    "func_ref": {"backing": "kallsyms", "module": null},
+                    "active": true, "static_call_matches": true}]),
+        );
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
+    }
+
+    #[test]
+    fn lsm_unclaimed_slot_patched_to_module_is_inconsistent() {
+        let mut h = lsm(
+            UNCLAIMED_LSM,
+            json!([{"hook": "file_open", "slot": 3, "func": null, "func_ref": null,
+                    "active": true, "static_call_matches": false,
+                    "static_call": "hgn_lsm_file_open [hgn_hook]",
+                    "static_call_ref": {"backing": "module_memory_only", "module": "hgn_hook"}}]),
+        );
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        let why = h.props["inconsistency"].as_str().unwrap();
+        assert!(
+            why.starts_with("file_open slot 3: no LSM claims it, but it is active and jumps to hgn_lsm_file_open [hgn_hook]"),
+            "{why}"
+        );
+        assert_eq!(
+            h.flags,
+            vec![Flag::UnbackedCode("hgn_lsm_file_open [hgn_hook]".into())]
+        );
+    }
+
+    #[test]
+    fn lsm_hook_in_module_or_on_wrong_list_is_inconsistent() {
+        let mut h = lsm(
+            "apparmor",
+            json!([{"hook": "file_open", "slot": 1, "func": "evil [rk]",
+                    "func_ref": {"backing": "kallsyms", "module": "rk"},
+                    "head_matches": false}]),
+        );
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(
+            h.props["inconsistency"],
+            "file_open slot 1: apparmor hook evil [rk] is in module rk, but LSMs are built in; \
+             file_open slot 1: apparmor entry evil [rk] is on this hook's list but points at another"
         );
     }
 

@@ -95,6 +95,7 @@ host really is. See also `man ./dist/huginn.8`.
 | netfilter hooks | `nfnetlink_hooks` | `NFNL_SUBSYS_HOOK` dump, per family/hook, in every network namespace | – |
 | netfilter hooks | `kmem_nf_hooks` | each namespace's `nf_hook_entries` tables, read from kernel memory | – |
 | tracepoint probes and static calls | `kmem_tracepoints` | every `struct tracepoint` (core kernel and each module), read from kernel memory | – |
+| LSM hooks | `kmem_lsm` | `static_calls_table` (6.12+) or `security_hook_heads`, read from kernel memory | – |
 | fanotify listeners | `proc_fanotify` | fanotify fds in `/proc/*/fdinfo` | – |
 
 **Source groups.** Collectors that read the same kernel structure share a
@@ -165,6 +166,15 @@ They need `CONFIG_PROC_KCORE`, `CONFIG_DEBUG_INFO_BTF` and
   pointing anywhere else was patched to run code no probe list shows, and is
   `Inconsistent` (reported as `tp:<tracepoint>` if it has no probes). Probes
   and static call targets kallsyms can't name get `UnbackedCode`.
+- **LSM hooks** are read from the kernel's hook tables: the static call
+  table on 6.12+, the per-hook lists before that. Each LSM (`lsm:selinux`,
+  `lsm:apparmor`, `lsm:bpf`, ...) is one hook listing every slot it holds.
+  Security modules are built in and register once at boot, so a hook in a
+  loadable module is `Inconsistent`. So is a static call that doesn't target
+  the function of the LSM that claimed the slot, a slot no LSM claimed that is
+  turned on or has a target (reported as `lsm:unclaimed`), and on older
+  kernels an entry on a list it doesn't point back at. Hook functions
+  kallsyms can't name get `UnbackedCode`.
 
 Code in a module that unlinked itself is still named, from the module's own
 symbol table, the same one the kernel's `%ps` uses.
@@ -172,8 +182,8 @@ symbol table, the same one the kernel's `%ps` uses.
 **Groups column.** The groups (A, B, C, E) exist only for BPF. A dash means the
 collector has no independent view from another group. Modules, ftrace,
 kprobes, netfilter and livepatches are cross-checked collector by collector
-instead, as described above. Tracepoints have one view, checked against the
-kernel's own static call rule.
+instead, as described above. Tracepoints and LSM hooks have one view each,
+checked against the rules the kernel itself keeps for them.
 
 **Read-only.** huginn does not load BPF programs, add probes, write to kernel
 interfaces, or load modules. Kernel memory is only read, through
@@ -199,8 +209,8 @@ Flags add detail:
   otherwise.
 - `OutOfTree` / `UnsignedModule`: from the kernel module taint letters.
 - `UnbackedCode`: an ftrace callback, netfilter hook, kprobe handler,
-  tracepoint probe or static call, or livepatch function points at code
-  kallsyms doesn't name.
+  tracepoint probe or static call, LSM hook, or livepatch function points at
+  code kallsyms doesn't name.
 
 ## Building
 
@@ -250,7 +260,7 @@ PLAN.md             design notes and milestones
   is not yet joined back to the BPF program or link that installed it.
 - **Netdev netfilter hooks are not read.** Ingress and egress hooks hang off
   each `net_device`; neither netfilter collector reads them yet.
-- **More kernel structures to walk:** LSM hooks, notifier chains.
+- **More kernel structures to walk:** notifier chains.
 - **No load-time event view.** Source group D (BPF LSM ledger,
   `PERF_RECORD_BPF_EVENT`) is not collected.
 - **No liveness heartbeat.** `NotFiring` relies on the kernel's run counters,

@@ -55,6 +55,15 @@
         "verdict_in": ["inconsistent"],
         "flags_include": ["unbacked_code"]
       }
+    },
+    {
+      "desc": "LSM slot taken by the hidden module: unclaimed, active, and unbacked",
+      "only_distros": ["fedora44"],
+      "match": {"class": "lsm", "ref_kind": "other", "ref_value": "lsm:unclaimed"},
+      "expect": {
+        "verdict_in": ["inconsistent"],
+        "flags_include": ["unbacked_code"]
+      }
     }
   ]
 }

@@ -453,6 +453,18 @@ impl Btf {
             .or_else(|| self.base.and_then(|b| b.enum_value(name)))
     }
 
+    /// Names and byte offsets of a struct's direct members, in order.
+    pub fn members(&self, struct_name: &str) -> Result<Vec<(String, u64)>, BtfError> {
+        let id = self.struct_id(struct_name)?;
+        let Kind::Struct { members } = &self.ty(self.resolve(id)).kind else {
+            return Err(BtfError::NoType(format!("struct {struct_name}")));
+        };
+        Ok(members
+            .iter()
+            .map(|m| (m.name.clone(), (m.bit_offset / 8) as u64))
+            .collect())
+    }
+
     pub fn has_struct(&self, name: &str) -> bool {
         self.struct_id(name).is_ok()
     }

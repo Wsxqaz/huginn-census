@@ -1,0 +1,20 @@
+{
+  "only_distros": ["fedora44"],
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "unclaimed file_open slot pointed at the module's function and turned on",
+      "match": {"class": "lsm", "ref_kind": "other", "ref_value": "lsm:unclaimed"},
+      "expect": {
+        "sources_include": ["kmem_lsm"],
+        "verdict_in": ["inconsistent"],
+        "flags_exclude": ["unbacked_code"]
+      }
+    },
+    {
+      "desc": "the LSMs that registered at boot stay consistent",
+      "match": {"class": "lsm", "ref_kind": "other", "ref_value": "lsm:selinux"},
+      "expect": {"verdict_in": ["unexplained"]}
+    }
+  ]
+}

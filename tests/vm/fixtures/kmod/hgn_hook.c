@@ -6,12 +6,15 @@
  * address, so the kernel aggregates them), with tp=1 a probe on the
  * sched_process_fork tracepoint, with tpcall=1 points the static call of the
  * unused sched_kthread_stop_ret tracepoint at its own function without
- * registering a probe, and with hide=1 unlinks itself from the module list the
- * way they hide from lsmod. The hooks do nothing. Built and loaded only inside
+ * registering a probe, with lsm_table=<address of static_calls_table> (6.12+)
+ * claims a free file_open slot of the LSM static call table the way a rootkit
+ * would, and with hide=1 unlinks itself from the module list the way they hide
+ * from lsmod. The hooks do nothing. Built and loaded only inside
  * disposable test VMs.
  */
 #include <linux/ftrace.h>
 #include <linux/kprobes.h>
+#include <linux/lsm_hooks.h>
 #include <linux/module.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
@@ -39,6 +42,10 @@ MODULE_PARM_DESC(tp, "also register a probe on the sched_process_fork tracepoint
 static bool tpcall;
 module_param(tpcall, bool, 0444);
 MODULE_PARM_DESC(tpcall, "also patch the static call of the sched_kthread_stop_ret tracepoint");
+
+static unsigned long lsm_table;
+module_param(lsm_table, ulong, 0444);
+MODULE_PARM_DESC(lsm_table, "address of static_calls_table: take a free file_open slot");
 
 static void notrace hgn_callback(unsigned long ip, unsigned long parent_ip,
 				 struct ftrace_ops *op, struct ftrace_regs *fregs)
@@ -156,6 +163,56 @@ static void hgn_unregister_tp(void)
 		tracepoint_probe_unregister(hgn_fork_tp, hgn_tp_probe, NULL);
 }
 
+#ifdef MAX_LSM_COUNT
+static int hgn_lsm_file_open(struct file *file)
+{
+	return 0;
+}
+
+static struct lsm_static_call *hgn_lsm_slot;
+
+/*
+ * Point a slot no LSM claimed at our function and turn it on, without a
+ * security_hook_list. The function allows everything.
+ */
+static int hgn_lsm_take(void)
+{
+	struct lsm_static_call *scall;
+	int i;
+
+	if (!lsm_table)
+		return 0;
+	scall = ((struct lsm_static_calls_table *)lsm_table)->file_open;
+	for (i = 0; i < MAX_LSM_COUNT; i++, scall++) {
+		if (!scall->hl && !static_key_enabled(&scall->active->key)) {
+			__static_call_update(scall->key, scall->trampoline,
+					     hgn_lsm_file_open);
+			static_branch_enable(scall->active);
+			hgn_lsm_slot = scall;
+			return 0;
+		}
+	}
+	return -ENOSPC;
+}
+
+static void hgn_lsm_release(void)
+{
+	if (!hgn_lsm_slot)
+		return;
+	static_branch_disable(hgn_lsm_slot->active);
+	__static_call_update(hgn_lsm_slot->key, hgn_lsm_slot->trampoline, NULL);
+}
+#else
+static int hgn_lsm_take(void)
+{
+	return lsm_table ? -EOPNOTSUPP : 0;
+}
+
+static void hgn_lsm_release(void)
+{
+}
+#endif
+
 static int __init hgn_init(void)
 {
 	int err = ftrace_set_filter(&hgn_ops, target, strlen(target), 0);
@@ -194,6 +251,19 @@ static int __init hgn_init(void)
 			return err;
 		}
 	}
+	err = hgn_lsm_take();
+	if (err) {
+		if (tp || tpcall)
+			hgn_unregister_tp();
+		if (kp) {
+			unregister_kretprobe(&hgn_krp);
+			unregister_kprobe(&hgn_kp);
+		}
+		if (nf)
+			nf_unregister_net_hook(&init_net, &hgn_nf_ops);
+		unregister_ftrace_function(&hgn_ops);
+		return err;
+	}
 	if (hide)
 		list_del_init(&THIS_MODULE->list);
 	return 0;
@@ -201,6 +271,7 @@ static int __init hgn_init(void)
 
 static void __exit hgn_exit(void)
 {
+	hgn_lsm_release();
 	if (tp || tpcall)
 		hgn_unregister_tp();
 	if (kp) {
@@ -215,4 +286,4 @@ static void __exit hgn_exit(void)
 module_init(hgn_init);
 module_exit(hgn_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("huginn test fixture: ftrace, netfilter, kprobe and tracepoint hooks, optionally unlinked");
+MODULE_DESCRIPTION("huginn test fixture: ftrace, netfilter, kprobe, tracepoint and LSM hooks, optionally unlinked");

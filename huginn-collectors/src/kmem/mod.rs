@@ -16,6 +16,7 @@ pub mod kcore;
 pub mod kprobes;
 pub mod ksyms;
 pub mod livepatch;
+pub mod lsm;
 pub mod modules;
 pub mod netfilter;
 pub mod tracepoints;

@@ -14,6 +14,7 @@ pub enum HookClass {
     Kprobe,
     Uprobe,
     Tracepoint,
+    Lsm,
     Netfilter,
     BpfLsm,
     Audit,
