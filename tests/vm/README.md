@@ -63,3 +63,10 @@ matching hook must satisfy every `expect` key: `groups_include`,
 must each match some observation), `observations_exclude` (raw subsets no
 observation may match), `verdict_in`, `flags_include`,
 `flags_exclude`, `owner_exe_contains`, `owner_package`.
+
+## Demos
+
+[`demo.py`](demo.py) records an asciinema cast of each detection scenario —
+planting the hooks, then `huginn scan` catching them — into
+[`demo/`](demo/README.md). See that directory's README for the list and how to
+regenerate.

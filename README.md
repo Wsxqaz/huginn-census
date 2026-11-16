@@ -251,6 +251,26 @@ netfilter hook, visible or unlinked from the module list, and a livepatch,
 visible or removed from sysfs), scans, and checks the report. It also fails any scan that makes the kernel load a
 module. See [tests/vm/README.md](tests/vm/README.md).
 
+## Demos
+
+`huginn scan` is a read-only census: it lists every kernel hook and flags the
+ones no independent source can vouch for. Each recording boots a disposable VM,
+plants one evasion technique, and scans — the red lines are what huginn caught.
+
+![a hidden module's hooks flagged across every class](tests/vm/demo/kmod-hidden.gif)
+
+Above: a module unlinks itself from the module list, then hooks ftrace, a
+kprobe, two tracepoints, an LSM slot, two notifier chains and netfilter. Every
+one of its hooks is flagged `UnbackedCode`, because the code behind it lives in
+a module kallsyms can no longer see.
+
+Eight more, one per technique — a kprobe hidden from `kprobes/list`, an ftrace
+hook unlinked from `ftrace_ops_list`, a netfilter hook dropped from the
+nfnetlink dump or rewritten in place, a bpf prog removed from `prog_idr`, a
+stolen LSM slot, a redirected tracepoint, and a livepatch hidden from sysfs —
+are in [tests/vm/demo/](tests/vm/demo/), recorded by
+[tests/vm/demo.py](tests/vm/demo.py).
+
 ## Layout
 
 ```text

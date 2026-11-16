@@ -1,3 +1,4 @@
 /target
 /tests/vm/out/
+/tests/vm/demo/.stage/
 __pycache__/
