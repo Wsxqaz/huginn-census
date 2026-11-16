@@ -20,6 +20,7 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(kmem::modules::KmemModuleList),
         Box::new(kmem::modules::KmemModTree),
         Box::new(livepatch::SysLivepatch),
+        Box::new(kmem::livepatch::KmemLivepatch),
         Box::new(bpf::prog_idr::BpfProgIdr),
         Box::new(bpf::kallsyms::BpfKallsyms),
         Box::new(bpf::link_idr::BpfLinkIdr),
@@ -31,5 +32,6 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(kmem::ftrace::KmemFtraceOps),
         Box::new(tracefs::DynamicEvents),
         Box::new(tracefs::KprobesList),
+        Box::new(kmem::kprobes::KmemKprobes),
     ]
 }

@@ -28,6 +28,19 @@
         "verdict_in": ["unexplained"],
         "flags_exclude": ["unbacked_code"]
       }
+    },
+    {
+      "desc": "kprobe and kretprobe on one address: aggregated in kprobe_table, listed separately, handlers named",
+      "match": {"class": "kprobe", "ref_kind": "function", "ref_value": "vfs_rmdir"},
+      "expect": {
+        "sources_include": ["tracefs_kprobes_list", "kmem_kprobes"],
+        "observations_include": [
+          {"type": "kprobe", "aggregated": true, "pre_handler": "hgn_kp_pre [hgn_hook]"},
+          {"type": "kretprobe", "aggregated": true, "handler": "hgn_kret [hgn_hook]"}
+        ],
+        "verdict_in": ["unexplained"],
+        "flags_exclude": ["unbacked_code"]
+      }
     }
   ]
 }

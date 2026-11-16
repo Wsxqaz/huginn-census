@@ -28,6 +28,16 @@
         "verdict_in": ["inconsistent"],
         "flags_include": ["unbacked_code"]
       }
+    },
+    {
+      "desc": "kprobe handlers in the hidden module are flagged",
+      "match": {"class": "kprobe", "ref_kind": "function", "ref_value": "vfs_rmdir"},
+      "expect": {
+        "sources_include": ["tracefs_kprobes_list", "kmem_kprobes"],
+        "observations_include": [{"type": "kprobe", "pre_handler": "hgn_kp_pre [hgn_hook]"}],
+        "verdict_in": ["inconsistent"],
+        "flags_include": ["unbacked_code"]
+      }
     }
   ]
 }

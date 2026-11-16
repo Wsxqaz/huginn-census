@@ -71,6 +71,12 @@ impl Kcore {
         Ok(u32::from_le_bytes(b))
     }
 
+    pub fn read_u8(&self, addr: u64) -> io::Result<u8> {
+        let mut b = [0u8; 1];
+        self.read(addr, &mut b)?;
+        Ok(b[0])
+    }
+
     pub fn u16(&self, addr: u64) -> io::Result<u16> {
         let mut b = [0u8; 2];
         self.read(addr, &mut b)?;

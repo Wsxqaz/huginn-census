@@ -105,8 +105,8 @@ Kernel module was loaded from outside the standard module search path.
 Kernel module lacks a valid cryptographic signature.
 .TP
 .B UnbackedCode
-An ftrace callback or netfilter hook function points at code kallsyms doesn't
-name: memory of a module hidden from the module list, or memory no module
+An ftrace callback, netfilter hook function, kprobe handler or livepatch
+replacement function points at code kallsyms doesn't name: memory of a module hidden from the module list, or memory no module
 covers at all.
 .SH SOURCE GROUPS
 huginn reads from five independent kernel structures.  A hook visible in some
@@ -135,7 +135,10 @@ filters read from kernel memory.  Netfilter hooks from \fBnfnetlink_hook\fR
 are compared, per network namespace and hook, with each namespace's
 \fBnf_hook_entries\fR tables read from kernel memory; an entry whose function
 differs from its \fBnf_hook_ops\fR is also flagged.  Trace kprobes in
-\fBdynamic_events\fR are compared with \fBkprobes/list\fR.
+\fBdynamic_events\fR are compared with \fBkprobes/list\fR, and
+\fBkprobes/list\fR with \fBkprobe_table\fR read from kernel memory.
+Livepatches in \fB/sys/kernel/livepatch\fR are compared with the
+\fBklp_patches\fR list read from kernel memory.
 .SH FILES
 .TP
 .B /proc/kallsyms

@@ -1,9 +1,10 @@
-# Out-of-tree module with an ftrace hook on do_unlinkat and a netfilter hook on
-# ipv4 local_in, left visible. nfnetlink_hook gives netfilter its second view
-# where the kernel has it (Fedora); Debian's kernel doesn't build it.
+# Out-of-tree module with an ftrace hook on do_unlinkat, a kprobe and kretprobe
+# on vfs_rmdir and a netfilter hook on ipv4 local_in, left visible.
+# nfnetlink_hook gives netfilter its second view where the kernel has it
+# (Fedora); Debian's kernel doesn't build it.
 modprobe nfnetlink_hook 2>/dev/null || true
 make -C kmod
-insmod kmod/hgn_hook.ko nf=1
+insmod kmod/hgn_hook.ko nf=1 kp=1
 grep hgn_hook /proc/modules
 cat /sys/kernel/tracing/enabled_functions
 grep -E "hgn|ftrace_trampoline" /proc/kallsyms

@@ -1,0 +1,15 @@
+{
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "patch removed from sysfs is still on klp_patches, so the views disagree",
+      "match": {"class": "livepatch", "ref_kind": "module", "ref_value": "hgn_lp"},
+      "expect": {
+        "sources_include": ["kmem_livepatch"],
+        "sources_exclude": ["sys_livepatch"],
+        "observations_include": [{"enabled": true}],
+        "verdict_in": ["inconsistent"]
+      }
+    }
+  ]
+}

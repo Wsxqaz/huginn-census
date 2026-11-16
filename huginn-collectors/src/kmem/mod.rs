@@ -13,7 +13,9 @@
 pub mod btf;
 pub mod ftrace;
 pub mod kcore;
+pub mod kprobes;
 pub mod ksyms;
+pub mod livepatch;
 pub mod modules;
 pub mod netfilter;
 

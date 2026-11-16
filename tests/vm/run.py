@@ -70,6 +70,9 @@ CORE_COLLECTORS = [
     "kmem_mod_tree",
     "kmem_ftrace_ops",
     "kmem_nf_hooks",
+    "kmem_kprobes",
+    "sys_livepatch",
+    "kmem_livepatch",
 ]
 
 

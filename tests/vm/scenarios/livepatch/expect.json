@@ -1,0 +1,26 @@
+{
+  "hooks": [
+    {
+      "desc": "patch seen in sysfs and on klp_patches, with the function it replaces",
+      "match": {"class": "livepatch", "ref_kind": "module", "ref_value": "hgn_lp"},
+      "expect": {
+        "sources_include": ["sys_livepatch", "kmem_livepatch"],
+        "observations_include": [{"enabled": true}],
+        "flags_exclude": ["unbacked_code"]
+      }
+    },
+    {
+      "desc": "the replaced function is patched through ftrace by the livepatch handler",
+      "match": {"class": "ftrace", "ref_kind": "function", "ref_value": "cmdline_proc_show"},
+      "expect": {
+        "sources_include": ["tracefs_enabled_functions", "kmem_ftrace_ops"],
+        "observations_include": [{"callback": "klp_ftrace_handler"}]
+      }
+    },
+    {
+      "desc": "the patch module carries the livepatch taint",
+      "match": {"class": "kernel_module", "ref_kind": "module", "ref_value": "hgn_lp"},
+      "expect": {"sources_include": ["proc_modules", "kmem_module_list", "kmem_mod_tree", "sys_module"]}
+    }
+  ]
+}

@@ -32,6 +32,16 @@
 //!   modules calling `register_kprobe` never appear in `dynamic_events`.
 //!   Probes on a module symbol (`mod:sym`) are skipped, because they stay
 //!   unregistered until the module loads. fprobes use ftrace, not kprobes.
+//! - **kprobe_table read from memory against kprobes/list** — the list is
+//!   the table printed by a show function, so both hold the same probes of
+//!   each type. A different count → `Inconsistent`.
+//! - a kprobe handler that kallsyms can't name → `Inconsistent` and
+//!   `Flag::UnbackedCode`.
+//!
+//! For `Livepatch` hooks, `sys_livepatch` (the patch kobjects) against
+//! `kmem_livepatch` (`klp_patches`): a patch registered in memory but missing
+//! from sysfs, or the reverse → `Inconsistent`. A replacement function that
+//! kallsyms can't name → `Inconsistent` and `Flag::UnbackedCode`.
 //!
 //! For `KernelModule` hooks, four views that read different structures:
 //! `/proc/modules` and `kmem_module_list` (the `modules` list, through the
@@ -104,6 +114,8 @@ const ENABLED_FUNCTIONS: &str = "tracefs_enabled_functions";
 const FTRACE_OPS: &str = "kmem_ftrace_ops";
 const NFNETLINK: &str = "nfnetlink_hooks";
 const NF_MEMORY: &str = "kmem_nf_hooks";
+const KPROBES_MEMORY: &str = "kmem_kprobes";
+const LIVEPATCH_VIEWS: &[&str] = &["sys_livepatch", "kmem_livepatch"];
 
 /// True if an enabled ftrace_ops patches every function. Computed over all hooks
 /// before the per-hook checks.
@@ -121,8 +133,31 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
         check_bpf_visibility(hook, meta);
     }
     match hook.class {
-        HookClass::Kprobe => check_kprobe_table(hook, meta),
-        HookClass::KernelModule => check_module_views(hook, meta),
+        HookClass::Kprobe => {
+            check_kprobe_table(hook, meta);
+            check_kprobe_memory(hook, meta);
+            check_code(
+                hook,
+                KPROBES_MEMORY,
+                &[
+                    ("pre_handler", "pre_handler_ref"),
+                    ("post_handler", "post_handler_ref"),
+                    ("handler", "handler_ref"),
+                    ("entry_handler", "entry_handler_ref"),
+                ],
+                "kprobe handler",
+            );
+        }
+        HookClass::KernelModule => check_views(hook, meta, MODULE_VIEWS, "module"),
+        HookClass::Livepatch => {
+            check_views(hook, meta, LIVEPATCH_VIEWS, "livepatch");
+            check_code(
+                hook,
+                "kmem_livepatch",
+                &[("/funcs/*/new_func", "/funcs/*/new_func_ref")],
+                "replacement function",
+            );
+        }
         HookClass::Ftrace => {
             check_ftrace_views(hook, meta);
             check_code(
@@ -155,13 +190,14 @@ fn mark_inconsistent(hook: &mut Hook, why: String) {
     hook.props.insert("inconsistency".into(), text.into());
 }
 
-fn check_module_views(hook: &mut Hook, meta: &ScanMeta) {
-    let seen: Vec<&str> = MODULE_VIEWS
+/// A hook seen by some of `views` and missing from others that ran.
+fn check_views(hook: &mut Hook, meta: &ScanMeta, views: &[&str], noun: &str) {
+    let seen: Vec<&str> = views
         .iter()
         .copied()
         .filter(|v| hook.observations.iter().any(|o| o.source == *v))
         .collect();
-    let missing: Vec<&str> = MODULE_VIEWS
+    let missing: Vec<&str> = views
         .iter()
         .copied()
         .filter(|v| meta.ran_sources.contains(*v) && !seen.contains(v))
@@ -170,7 +206,7 @@ fn check_module_views(hook: &mut Hook, meta: &ScanMeta) {
         mark_inconsistent(
             hook,
             format!(
-                "module seen by {} but missing from {}",
+                "{noun} seen by {} but missing from {}",
                 seen.join(", "),
                 missing.join(", ")
             ),
@@ -208,26 +244,27 @@ fn check_ftrace_views(hook: &mut Hook, meta: &ScanMeta) {
 }
 
 /// Flag code pointers that kallsyms can't name. `fields` are (display, ref)
-/// pairs in the raw data of `source`'s observations.
+/// pairs in the raw data of `source`'s observations: member names, or
+/// `/array/*/member` for one pair per array element.
 fn check_code(hook: &mut Hook, source: &str, fields: &[(&str, &str)], noun: &str) {
     let mut unbacked = Vec::new();
     for o in hook.observations.iter().filter(|o| o.source == source) {
         for &(display, reference) in fields {
-            let r = &o.raw[reference];
-            let code = o.raw[display].as_str().unwrap_or("?").to_string();
-            match r["backing"].as_str() {
-                Some("module_memory_only") => unbacked.push((
-                    code,
-                    format!(
-                        "{noun} lies in module {}, which kallsyms and the module list don't show",
-                        r["module"].as_str().unwrap_or("?")
-                    ),
-                )),
-                Some("none") => unbacked.push((
-                    code.clone(),
-                    format!("{noun} {code} is in no module and has no symbol"),
-                )),
-                _ => {}
+            for (code, r) in code_pairs(&o.raw, display, reference) {
+                match r["backing"].as_str() {
+                    Some("module_memory_only") => unbacked.push((
+                        code.clone(),
+                        format!(
+                            "{noun} {code} lies in module {}, which kallsyms and the module list don't show",
+                            r["module"].as_str().unwrap_or("?")
+                        ),
+                    )),
+                    Some("none") => unbacked.push((
+                        code.clone(),
+                        format!("{noun} {code} is in no module and has no symbol"),
+                    )),
+                    _ => {}
+                }
             }
         }
     }
@@ -239,6 +276,53 @@ fn check_code(hook: &mut Hook, source: &str, fields: &[(&str, &str)], noun: &str
             hook.flags.push(flag);
         }
         mark_inconsistent(hook, why);
+    }
+}
+
+fn code_pairs<'a>(
+    raw: &'a serde_json::Value,
+    display: &str,
+    reference: &str,
+) -> Vec<(String, &'a serde_json::Value)> {
+    let pair = |v: &'a serde_json::Value, d: &str, r: &str| {
+        (v[d].as_str().unwrap_or("?").to_string(), &v[r])
+    };
+    match (display.split_once("/*/"), reference.split_once("/*/")) {
+        (Some((array, d)), Some((_, r))) => raw
+            .pointer(array)
+            .and_then(|a| a.as_array())
+            .into_iter()
+            .flatten()
+            .map(|e| pair(e, d, r))
+            .collect(),
+        _ => vec![pair(raw, display, reference)],
+    }
+}
+
+/// kprobes/list prints `kprobe_table` through a show function; the table read
+/// from memory must hold the same probes of each type.
+fn check_kprobe_memory(hook: &mut Hook, meta: &ScanMeta) {
+    if !meta.ran_sources.contains(KPROBES_LIST) || !meta.ran_sources.contains(KPROBES_MEMORY) {
+        return;
+    }
+    let count = |source: &str, kind: &str| {
+        hook.observations
+            .iter()
+            .filter(|o| o.source == source)
+            .filter(|o| o.raw.get("type").and_then(|v| v.as_str()) == Some(kind))
+            .count()
+    };
+    let why: Vec<String> = ["kprobe", "kretprobe"]
+        .into_iter()
+        .filter_map(|kind| {
+            let memory = count(KPROBES_MEMORY, kind);
+            let listed = count(KPROBES_LIST, kind);
+            (memory != listed)
+                .then(|| format!("{memory} {kind} in kprobe_table, {listed} in kprobes/list"))
+        })
+        .collect();
+    for w in why {
+        mark_inconsistent(hook, w);
     }
 }
 
@@ -379,6 +463,7 @@ mod tests {
             ]
             .iter()
             .chain(MODULE_VIEWS)
+            .chain(LIVEPATCH_VIEWS)
             .map(|s| s.to_string())
             .collect(),
             ftrace_patches_all: false,
@@ -610,6 +695,96 @@ mod tests {
         assert!(
             h.flags
                 .contains(&Flag::UnbackedCode("0xffffffffc0de0000".into()))
+        );
+    }
+
+    fn with_kprobe_memory() -> ScanMeta {
+        let mut m = meta(&[], &[]);
+        m.ran_sources.insert(KPROBES_MEMORY.into());
+        m
+    }
+
+    #[test]
+    fn kprobe_table_and_list_must_agree() {
+        let mem = |kind: &str| {
+            (
+                KPROBES_MEMORY,
+                json!({"type": kind, "pre_handler_ref": {"backing": "kallsyms"}}),
+            )
+        };
+        let mut h = hook_of(HookClass::Kprobe, &[mem("kprobe"), registered("kprobe")]);
+        check_hook(&mut h, &with_kprobe_memory());
+        assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
+
+        // In the table, missing from the list a show function printed.
+        let mut h = hook_of(
+            HookClass::Kprobe,
+            &[mem("kprobe"), mem("kretprobe"), registered("kprobe")],
+        );
+        check_hook(&mut h, &with_kprobe_memory());
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.props["inconsistency"],
+            "1 kretprobe in kprobe_table, 0 in kprobes/list"
+        );
+    }
+
+    #[test]
+    fn kprobe_handler_in_hidden_module_is_flagged() {
+        let raw = json!({
+            "type": "kprobe",
+            "pre_handler": "hgn_pre [hgn_hook]",
+            "pre_handler_ref": {"backing": "module_memory_only", "module": "hgn_hook"},
+        });
+        let mut h = hook_of(
+            HookClass::Kprobe,
+            &[(KPROBES_MEMORY, raw), registered("kprobe")],
+        );
+        check_hook(&mut h, &with_kprobe_memory());
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert!(
+            h.flags
+                .contains(&Flag::UnbackedCode("hgn_pre [hgn_hook]".into()))
+        );
+    }
+
+    #[test]
+    fn livepatch_hidden_from_sysfs_is_inconsistent() {
+        let funcs = json!({"funcs": [{"new_func": "lp [hgn_lp]", "new_func_ref": {"backing": "kallsyms", "module": "hgn_lp"}}]});
+        let mut h = hook_of(
+            HookClass::Livepatch,
+            &[
+                ("kmem_livepatch", funcs.clone()),
+                ("sys_livepatch", json!({})),
+            ],
+        );
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
+
+        let mut h = hook_of(HookClass::Livepatch, &[("kmem_livepatch", funcs)]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.props["inconsistency"],
+            "livepatch seen by kmem_livepatch but missing from sys_livepatch"
+        );
+    }
+
+    #[test]
+    fn livepatch_function_without_symbol_is_flagged() {
+        let raw = json!({"funcs": [
+            {"new_func": "lp [hgn_lp]", "new_func_ref": {"backing": "kallsyms", "module": "hgn_lp"}},
+            {"new_func": "0xffffffffc0de0000", "new_func_ref": {"backing": "none", "module": null}},
+        ]});
+        let mut h = hook_of(
+            HookClass::Livepatch,
+            &[("kmem_livepatch", raw), ("sys_livepatch", json!({}))],
+        );
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.flags,
+            vec![Flag::UnbackedCode("0xffffffffc0de0000".into())]
         );
     }
 
