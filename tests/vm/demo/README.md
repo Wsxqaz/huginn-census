@@ -1,8 +1,13 @@
 # Demos
 
-Each recording boots the same disposable VM the test suite uses, plants the
-hooks for one detection scenario, and runs `huginn scan`. The planted hook is
-the line `huginn` flags `Inconsistent`.
+Each recording boots the same disposable VM the test suite uses and tells one
+detection scenario in three beats:
+
+1. plant the hook;
+2. show the stock tool that *should* list it being blind to it (`lsmod`,
+   `kprobes/list`, `bpftool`, `/sys/kernel/livepatch`, …);
+3. `huginn scan | grep Inconsistent` flags it, and `huginn explain` names the
+   reason and the sources that disagree.
 
 Regenerate with [`../demo.py`](../demo.py) (needs [`agg`](https://github.com/asciinema/agg)
 on `PATH` for the GIFs):

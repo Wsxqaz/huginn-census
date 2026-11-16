@@ -3,10 +3,16 @@
 
 For every detection scenario this boots the same disposable VM the test suite
 uses (reusing run.py's Guest), runs the scenario's setup.sh to plant the hooks,
-then runs `huginn scan` and captures its human-readable output. The planting
-commands and the real scan output are written as an asciinema v2 .cast under
-tests/vm/demo/, with the Inconsistent lines highlighted. If `agg` is on PATH,
-each .cast is also rendered to a .gif.
+then tells the story in three beats:
+
+  1. the stock tool that *should* list the hook is blind to it;
+  2. `huginn scan` flags it (filtered to the Inconsistent lines, not the whole
+     census);
+  3. `huginn explain` names the reason and the sources that disagree.
+
+Each demo is written as an asciinema v2 .cast under tests/vm/demo/, with the
+flagged lines and the reason highlighted. If `agg` is on PATH, each .cast is
+also rendered to a .gif.
 
 Usage:
     tests/vm/demo.py                 # every detection scenario
@@ -27,18 +33,85 @@ import run  # the test harness: Guest, golden_image, build_stage, HERE
 
 OUT = run.HERE / "demo"
 
-# scenario -> (distro, one-line caption). Each produces at least one Inconsistent
-# hook; the distro is the one whose kernel shows the richest result.
+# Each demo: the distro to record on, a caption, the stock commands that are
+# blind to the planted hook (shown with their real output), and a substring
+# that picks which Inconsistent hook to `explain`.
 DEMOS = {
-    "kmod-hidden":     ("fedora44", "A module unlinks itself from the module list, then hooks everything"),
-    "ftrace-hidden":   ("fedora44", "An ftrace hook spliced out of ftrace_ops_list, site left patched"),
-    "kprobe-hidden":   ("fedora44", "A kprobe suppressed from kprobes/list but kept in kprobe_table"),
-    "nf-hidden":       ("fedora44", "A netfilter hook dropped from the nfnetlink dump"),
-    "nf-patch":        ("fedora44", "A netfilter hook entry rewritten in place, differing from its ops"),
-    "bpf-hidden":      ("fedora44", "A held bpf prog removed from prog_idr but still in kallsyms"),
-    "lsm":             ("fedora44", "A free LSM static-call slot taken and turned on"),
-    "tracepoint":      ("fedora44", "A tracepoint's static call redirected with no probe to back it"),
-    "livepatch-hidden": ("fedora44", "A livepatch that deleted its sysfs entry but stays applied"),
+    "kmod-hidden": {
+        "distro": "fedora44",
+        "caption": "A module unlinks itself from the module list, then hooks everything",
+        "blind": [
+            ("lsmod can't see the module", "lsmod | grep hgn_hook || echo '(not in lsmod)'"),
+            ("but sysfs still has it", "ls -d /sys/module/hgn_hook"),
+        ],
+        "focus": "KernelModule",
+    },
+    "ftrace-hidden": {
+        "distro": "fedora44",
+        "caption": "An ftrace hook spliced out of ftrace_ops_list, site left patched",
+        "blind": [
+            ("the call site is still patched...", "grep -m1 '^do_unlinkat ' /sys/kernel/tracing/enabled_functions"),
+        ],
+        "focus": 'Ftrace Function("do_unlinkat")',
+    },
+    "kprobe-hidden": {
+        "distro": "fedora44",
+        "caption": "A kprobe suppressed from kprobes/list but kept in kprobe_table",
+        "blind": [
+            ("kprobes/list dropped it", "grep vfs_rmdir /sys/kernel/debug/kprobes/list || echo '(not listed)'"),
+            ("but dynamic_events still has it", "grep vfs_rmdir /sys/kernel/tracing/dynamic_events"),
+        ],
+        "focus": 'Kprobe Function("vfs_rmdir")',
+    },
+    "nf-hidden": {
+        "distro": "fedora44",
+        "caption": "A netfilter hook dropped from the nfnetlink dump",
+        "blind": [
+            ("nftables has no such rule", "nft list ruleset | grep -i hgn || echo '(nothing in nftables)'"),
+        ],
+        "focus": "hgn_nf_hook",
+    },
+    "nf-patch": {
+        "distro": "fedora44",
+        "caption": "A netfilter hook entry rewritten in place, differing from its ops",
+        "blind": [
+            ("nftables has no such rule", "nft list ruleset | grep -i hgn || echo '(nothing in nftables)'"),
+        ],
+        "focus": "hgn_nf_orig",
+    },
+    "bpf-hidden": {
+        "distro": "fedora44",
+        "caption": "A held bpf prog removed from prog_idr but still in kallsyms",
+        "blind": [
+            ("bpftool lists no such program", "bpftool prog list | grep hgn_sockf || echo '(not in bpftool)'"),
+            ("but the JIT'd code is in kallsyms", "grep -om1 'bpf_prog_[0-9a-f]*_hgn_sockf' /proc/kallsyms"),
+        ],
+        "focus": "BpfProg",
+    },
+    "lsm": {
+        "distro": "fedora44",
+        "caption": "A free LSM static-call slot taken and turned on",
+        "blind": [
+            ("the active LSM list looks normal", "cat /sys/kernel/security/lsm"),
+        ],
+        "focus": "lsm:unclaimed",
+    },
+    "tracepoint": {
+        "distro": "fedora44",
+        "caption": "A tracepoint's static call redirected with no probe to back it",
+        "blind": [
+            ("tracefs shows the tracepoint off", "cat /sys/kernel/tracing/events/sched/sched_kthread_stop_ret/enable"),
+        ],
+        "focus": "sched_kthread_stop_ret",
+    },
+    "livepatch-hidden": {
+        "distro": "fedora44",
+        "caption": "A livepatch that deleted its sysfs entry but stays applied",
+        "blind": [
+            ("sysfs shows no livepatch", "ls /sys/kernel/livepatch/ 2>/dev/null | grep . || echo '(empty)'"),
+        ],
+        "focus": "Livepatch",
+    },
 }
 
 # Commands worth showing as the "planting" step; the rest of setup.sh is build
@@ -51,12 +124,13 @@ RED = "\x1b[1;31m"
 DIM = "\x1b[2m"
 GREEN = "\x1b[1;32m"
 CYAN = "\x1b[36m"
+YELLOW = "\x1b[1;33m"
 
 
 class Cast:
     """Builds an asciinema v2 recording programmatically."""
 
-    def __init__(self, width: int = 98, height: int = 32):
+    def __init__(self, width: int = 94, height: int = 30):
         self.w, self.h = width, height
         self.t = 0.0
         self.events: list = []
@@ -70,8 +144,7 @@ class Cast:
     def prompt(self) -> None:
         self._emit(f"{GREEN}hgn{RESET}:{CYAN}~{RESET}$ ")
 
-    def typed(self, command: str, cps: float = 32.0) -> None:
-        """Type a command a character at a time, then press enter."""
+    def typed(self, command: str, cps: float = 34.0) -> None:
         for ch in command:
             self._emit(ch)
             self.t += 1.0 / cps
@@ -82,7 +155,7 @@ class Cast:
         self._emit(text + "\r\n")
         self.t += dt
 
-    def output(self, text: str, dt: float = 0.04) -> None:
+    def output(self, text: str, dt: float = 0.05) -> None:
         for ln in text.splitlines():
             self._emit(ln + "\r\n")
             self.t += dt
@@ -93,7 +166,7 @@ class Cast:
             "width": self.w,
             "height": self.h,
             "timestamp": int(time.time()),
-            "idle_time_limit": 1.5,
+            "idle_time_limit": 1.2,
             "env": {"TERM": "xterm-256color", "SHELL": "/bin/bash"},
         }
         with path.open("w") as f:
@@ -103,7 +176,6 @@ class Cast:
 
 
 def plant_commands(scenario: str) -> list[str]:
-    """The real hook-planting commands from a scenario's setup.sh."""
     text = (run.HERE / "scenarios" / scenario / "setup.sh").read_text()
     cmds = []
     for raw in text.splitlines():
@@ -115,21 +187,36 @@ def plant_commands(scenario: str) -> list[str]:
     return cmds
 
 
-def colorize_scan(text: str) -> str:
+def color_scan(lines: list[str]) -> str:
     out = []
-    for ln in text.splitlines():
+    for ln in lines:
         if ln.startswith("host ") or ln.endswith(" hooks"):
             out.append(BOLD + ln + RESET)
         elif "Inconsistent" in ln:
             out.append(RED + ln + RESET)
-        elif "Known" in ln or "Explained" in ln:
-            out.append(DIM + ln + RESET)
         else:
             out.append(ln)
     return "\n".join(out)
 
 
-def record(scenario: str, distro: str, caption: str, stage: Path) -> Path:
+def color_explain(text: str) -> str:
+    out = []
+    for ln in text.splitlines():
+        if ln.startswith("verdict:") and "Inconsistent" in ln:
+            out.append(ln.replace("Inconsistent", RED + "Inconsistent" + RESET))
+        elif ln.lstrip().startswith("because:"):
+            out.append(YELLOW + ln + RESET)
+        elif ln.startswith("observations:") or ln.startswith("flags:"):
+            out.append(BOLD + ln + RESET)
+        elif ln.lstrip().startswith("source="):
+            out.append(CYAN + ln + RESET)
+        else:
+            out.append(ln)
+    return "\n".join(out)
+
+
+def record(scenario: str, spec: dict, stage: Path) -> Path:
+    distro = spec["distro"]
     work = Path(tempfile.mkdtemp(prefix=f"hgn-demo-{scenario}-"))
     guest = run.Guest(work, run.golden_image(distro), packages=[])
     try:
@@ -143,32 +230,63 @@ def record(scenario: str, distro: str, caption: str, stage: Path) -> Path:
         if setup.returncode != 0:
             raise RuntimeError(f"setup.sh exited {setup.returncode}: {setup.stderr.strip()}")
         kernel = guest.ssh("uname -r").stdout.strip()
-        scan = guest.ssh("sudo /opt/huginn-test/huginn scan")
-        flagged = sum(1 for ln in scan.stdout.splitlines() if "Inconsistent" in ln)
+
+        # Every blind probe runs as root: tracefs, debugfs and nft are root-only,
+        # so a non-root read would look "blind" for the wrong reason.
+        blind = [(cap, cmd, guest.ssh(f"cd /opt/huginn-test && sudo {cmd}", check=False).stdout.rstrip())
+                 for cap, cmd in spec["blind"]]
+
+        pretty = guest.ssh("sudo /opt/huginn-test/huginn scan").stdout
+        guest.ssh("sudo /opt/huginn-test/huginn scan --json > /tmp/r.json")
+        host_line = next((l for l in pretty.splitlines() if l.startswith("host ")), "")
+        count_line = next((l for l in pretty.splitlines() if l.endswith(" hooks")), "")
+        inconsistent = [l for l in pretty.splitlines() if "Inconsistent" in l]
+        hit = next((l for l in inconsistent if spec["focus"] in l), inconsistent[0])
+        hook_id = hit.split()[0]
+        explain = guest.ssh(
+            f"sudo /opt/huginn-test/huginn explain {hook_id} /tmp/r.json | grep -v '^    '"
+        ).stdout.rstrip()
     finally:
         guest.shutdown()
 
     cast = Cast()
     cast.pause(0.6)
-    cast.line(f"{BOLD}huginn{RESET}  —  {scenario}  ({distro}, {kernel})")
-    cast.line(f"{DIM}{caption}{RESET}")
+    cast.line(f"{BOLD}huginn{RESET}  —  {scenario}  {DIM}({distro}, {kernel}){RESET}")
+    cast.line(f"{DIM}{spec['caption']}{RESET}")
     cast.line()
-    cast.pause(0.8)
+    cast.pause(0.7)
+
     cast.line(f"{DIM}# plant the hooks{RESET}")
     for cmd in plant_commands(scenario):
         cast.prompt()
-        cast.typed(f"sudo {cmd}" if not cmd.startswith(("echo", "nft")) else cmd)
-        cast.pause(0.2)
-    cast.pause(0.7)
+        cast.typed(cmd if cmd.startswith(("echo", "nft")) else f"sudo {cmd}")
+        cast.pause(0.15)
+    cast.pause(0.6)
     cast.line()
-    cast.line(f"{DIM}# a read-only census of every kernel hook{RESET}")
+
+    cast.line(f"{DIM}# the usual tools don't see it{RESET}")
+    for cap, cmd, out in blind:
+        cast.prompt()
+        cast.typed(f"sudo {cmd}")
+        if out:
+            cast.output(out)
+        cast.line(f"{DIM}  ↑ {cap}{RESET}")
+        cast.pause(0.5)
+    cast.pause(0.5)
+    cast.line()
+
+    cast.line(f"{DIM}# huginn reconciles every source and flags what disagrees{RESET}")
     cast.prompt()
-    cast.typed("sudo huginn scan")
-    cast.pause(0.4)
-    cast.output(colorize_scan(scan.stdout))
-    cast.pause(1.0)
+    cast.typed("sudo huginn scan | grep Inconsistent")
+    cast.pause(0.3)
+    cast.output(color_scan([host_line, count_line, *inconsistent]))
+    cast.pause(0.9)
     cast.line()
-    cast.line(f"{RED}→ {flagged} hook(s) flagged Inconsistent{RESET}")
+
+    cast.prompt()
+    cast.typed(f"sudo huginn explain {hook_id}")
+    cast.pause(0.3)
+    cast.output(color_explain(explain))
     cast.pause(2.0)
 
     cast_path = OUT / f"{scenario}.cast"
@@ -181,7 +299,7 @@ def render_gif(cast: Path) -> bool:
     if not shutil.which("agg"):
         return False
     gif = cast.with_suffix(".gif")
-    subprocess.run(["agg", "--theme", "asciinema", "--font-size", "13",
+    subprocess.run(["agg", "--theme", "asciinema", "--font-size", "14",
                     str(cast), str(gif)], check=True)
     return True
 
@@ -197,15 +315,15 @@ def main() -> int:
     OUT.mkdir(exist_ok=True)
     stage = OUT / ".stage"
     run.build_stage(stage)
-    for distro in {DEMOS[s][0] for s in scenarios}:
+    for distro in {DEMOS[s]["distro"] for s in scenarios}:
         run.golden_image(distro)
 
     for scenario in scenarios:
-        distro, caption = DEMOS[scenario]
-        run.log(f"recording {scenario} ({distro})")
-        cast = record(scenario, distro, caption, stage)
+        run.log(f"recording {scenario} ({DEMOS[scenario]['distro']})")
+        cast = record(scenario, DEMOS[scenario], stage)
         gif = (not args.no_gif) and render_gif(cast)
-        run.log(f"  wrote {cast.relative_to(run.HERE)}" + (f" and {cast.with_suffix('.gif').name}" if gif else ""))
+        run.log(f"  wrote {cast.relative_to(run.HERE)}"
+                + (f" and {cast.with_suffix('.gif').name}" if gif else ""))
     shutil.rmtree(stage, ignore_errors=True)
     return 0
 

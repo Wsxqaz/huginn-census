@@ -537,15 +537,21 @@ fn check_bpf_visibility(hook: &mut Hook, meta: &ScanMeta) {
     // Group B ran and produced at least one result (JIT on, kallsyms readable).
     let b_has_data = meta.groups_with_obs.contains(&SourceGroup::B);
 
-    // B-not-A: in kallsyms but not IDR.
-    if has_b && !has_a && meta.ran_groups.contains(&SourceGroup::A) {
-        hook.verdict = Verdict::Inconsistent;
-        return;
-    }
-
-    // C-not-A: fd held by process but not IDR-enumerable.
-    if has_c && !has_a && meta.ran_groups.contains(&SourceGroup::A) {
-        hook.verdict = Verdict::Inconsistent;
+    // B-not-A / C-not-A: in kallsyms, or held by a process fd, but not in the
+    // IDR the kernel enumerates. The IDR walk is authoritative, so a prog it
+    // misses that these sources still show was hidden from it.
+    if !has_a && (has_b || has_c) && meta.ran_groups.contains(&SourceGroup::A) {
+        let mut seen = Vec::new();
+        if has_b {
+            seen.push("kallsyms");
+        }
+        if has_c {
+            seen.push("a process fd");
+        }
+        mark_inconsistent(
+            hook,
+            format!("in {} but not the bpf prog IDR", seen.join(" and ")),
+        );
         return;
     }
 

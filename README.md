@@ -255,7 +255,9 @@ module. See [tests/vm/README.md](tests/vm/README.md).
 
 `huginn scan` is a read-only census: it lists every kernel hook and flags the
 ones no independent source can vouch for. Each recording boots a disposable VM,
-plants one evasion technique, and scans — the red lines are what huginn caught.
+plants one evasion technique, shows the stock tool that is now blind to it
+(`lsmod`, `kprobes/list`, `bpftool`, ...), then lets `huginn scan` flag it and
+`huginn explain` name the reason and the sources that disagree.
 
 ![a hidden module's hooks flagged across every class](tests/vm/demo/kmod-hidden.gif)
 
