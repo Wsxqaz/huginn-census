@@ -38,6 +38,23 @@
         "verdict_in": ["inconsistent"],
         "flags_include": ["unbacked_code"]
       }
+    },
+    {
+      "desc": "tracepoint probe in the hidden module is flagged",
+      "match": {"class": "tracepoint", "ref_kind": "other", "ref_value": "tp:sched_process_fork hgn_tp_probe [hgn_hook]"},
+      "expect": {
+        "verdict_in": ["inconsistent"],
+        "flags_include": ["unbacked_code"]
+      }
+    },
+    {
+      "desc": "static call patched to the hidden module's code: patched and unbacked",
+      "match": {"class": "tracepoint", "ref_kind": "other", "ref_value": "tp:sched_kthread_stop_ret"},
+      "expect": {
+        "observations_include": [{"static_call": "hgn_tp_hijack [hgn_hook]", "static_call_matches": false}],
+        "verdict_in": ["inconsistent"],
+        "flags_include": ["unbacked_code"]
+      }
     }
   ]
 }

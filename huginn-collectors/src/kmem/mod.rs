@@ -18,6 +18,7 @@ pub mod ksyms;
 pub mod livepatch;
 pub mod modules;
 pub mod netfilter;
+pub mod tracepoints;
 
 use std::collections::HashMap;
 use std::fs;
@@ -105,6 +106,19 @@ impl Kmem {
             [] => Err(format!("kallsyms has no {name} (CONFIG_KALLSYMS_ALL off?)")),
             _ => Err(format!("kallsyms has several symbols named {name}")),
         }
+    }
+
+    /// `bpf_prog->aux->id`.
+    pub fn bpf_prog_id(&self, prog: u64) -> Result<u32, String> {
+        let b = &self.btf;
+        let e = |e: btf::BtfError| e.to_string();
+        let aux = self
+            .kcore
+            .u64(prog + b.offset_of("bpf_prog", "aux").map_err(e)?)
+            .map_err(|e| format!("bpf_prog {prog:#x}: {e}"))?;
+        self.kcore
+            .u32(aux + b.offset_of("bpf_prog_aux", "id").map_err(e)?)
+            .map_err(|e| format!("bpf_prog_aux {aux:#x}: {e}"))
     }
 
     /// Name a code address and say what backs it: a kallsyms symbol, a module

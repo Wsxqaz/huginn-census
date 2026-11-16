@@ -41,6 +41,16 @@
         "verdict_in": ["unexplained"],
         "flags_exclude": ["unbacked_code"]
       }
+    },
+    {
+      "desc": "the module's tracepoint probe, owned by the module",
+      "match": {"class": "tracepoint", "ref_kind": "other", "ref_value": "tp:sched_process_fork hgn_tp_probe [hgn_hook]"},
+      "expect": {
+        "sources_include": ["kmem_tracepoints"],
+        "observations_include": [{"static_call_matches": true}],
+        "verdict_in": ["unexplained"],
+        "flags_exclude": ["unbacked_code"]
+      }
     }
   ]
 }

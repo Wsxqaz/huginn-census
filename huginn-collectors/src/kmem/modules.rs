@@ -29,6 +29,8 @@ pub struct KModule {
     pub ranges: Vec<(u64, u64)>,
     /// `struct mod_kallsyms *`: the module's own symbol table, 0 if none.
     pub kallsyms: u64,
+    /// The module's tracepoints: (`tracepoints_ptrs`, `num_tracepoints`).
+    pub tracepoints: (u64, u32),
 }
 
 #[derive(Default)]
@@ -122,6 +124,7 @@ struct Layout {
     state: u64,
     taints: Option<u64>,
     kallsyms: Option<u64>,
+    tracepoints: Option<(u64, u64)>,
     /// Offsets of (base, size) pairs; size is an `unsigned int`.
     ranges: Vec<(u64, u64)>,
     unformed: Option<i64>,
@@ -168,6 +171,10 @@ fn layout(k: &Kmem) -> Result<Layout, String> {
         state: b.offset_of("module", "state").map_err(e)?,
         taints: b.offset_of("module", "taints").ok(),
         kallsyms: b.offset_of("module", "kallsyms").ok(),
+        tracepoints: b
+            .offset_of("module", "tracepoints_ptrs")
+            .ok()
+            .zip(b.offset_of("module", "num_tracepoints").ok()),
         ranges,
         unformed: b.enum_value("MODULE_STATE_UNFORMED"),
         states,
@@ -194,6 +201,13 @@ fn read_module(k: &Kmem, l: &Layout, addr: u64) -> Result<Option<KModule>, Strin
         Some(off) => k.kcore.u64(addr + off).map_err(err)?,
         None => 0,
     };
+    let tracepoints = match l.tracepoints {
+        Some((ptrs, num)) => (
+            k.kcore.u64(addr + ptrs).map_err(err)?,
+            k.kcore.u32(addr + num).map_err(err)?,
+        ),
+        None => (0, 0),
+    };
     let mut ranges = Vec::new();
     for &(base_off, size_off) in &l.ranges {
         let base = k.kcore.u64(addr + base_off).map_err(err)?;
@@ -215,6 +229,7 @@ fn read_module(k: &Kmem, l: &Layout, addr: u64) -> Result<Option<KModule>, Strin
         taints,
         ranges,
         kallsyms,
+        tracepoints,
     }))
 }
 
@@ -380,6 +395,7 @@ mod tests {
             taints: 0,
             ranges: vec![(base, 0x1000)],
             kallsyms: 0,
+            tracepoints: (0, 0),
         };
         let w = ModuleWalk {
             list: Some(Ok(vec![m("listed", 0xffffffffc0000000)])),

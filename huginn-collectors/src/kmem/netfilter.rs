@@ -277,16 +277,7 @@ fn origin(
         return nft_chain(k, ops_priv);
     }
     if ops_type.is_some() && ops_type == l.op_bpf && ops_priv != 0 {
-        let b = &k.btf;
-        let e = |e: BtfError| e.to_string();
-        let aux = k
-            .kcore
-            .u64(ops_priv + b.offset_of("bpf_prog", "aux").map_err(e)?)
-            .map_err(|e| format!("bpf_prog {ops_priv:#x}: {e}"))?;
-        let prog_id = k
-            .kcore
-            .u32(aux + b.offset_of("bpf_prog_aux", "id").map_err(e)?)
-            .map_err(|e| format!("bpf_prog_aux {aux:#x}: {e}"))?;
+        let prog_id = k.bpf_prog_id(ops_priv)?;
         return Ok(Origin::Bpf { prog_id });
     }
     Ok(Origin::Native)

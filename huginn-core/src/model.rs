@@ -13,6 +13,7 @@ pub enum HookClass {
     Livepatch,
     Kprobe,
     Uprobe,
+    Tracepoint,
     Netfilter,
     BpfLsm,
     Audit,

@@ -73,6 +73,7 @@ CORE_COLLECTORS = [
     "kmem_kprobes",
     "sys_livepatch",
     "kmem_livepatch",
+    "kmem_tracepoints",
 ]
 
 

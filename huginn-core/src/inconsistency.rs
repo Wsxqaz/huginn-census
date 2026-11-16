@@ -70,6 +70,14 @@
 //! - a hook function that kallsyms can't name → `Inconsistent` and
 //!   `Flag::UnbackedCode`, as for ftrace callbacks.
 //!
+//! For `Tracepoint` hooks, `kmem_tracepoints` (each tracepoint's probes and
+//! static call, read from memory):
+//! - a static call that points neither at the only probe nor, with none or
+//!   several, at the tracepoint's iterator was patched to run code the probe
+//!   list doesn't show → `Inconsistent`.
+//! - a probe or static call target that kallsyms can't name → `Inconsistent`
+//!   and `Flag::UnbackedCode`.
+//!
 //! # NotFiring / heartbeat
 //! A BPF prog with `run_cnt == 0` and `run_time_ns == 0` has never been
 //! triggered since it was loaded.  This may indicate a misconfigured hook or
@@ -116,6 +124,7 @@ const NFNETLINK: &str = "nfnetlink_hooks";
 const NF_MEMORY: &str = "kmem_nf_hooks";
 const KPROBES_MEMORY: &str = "kmem_kprobes";
 const LIVEPATCH_VIEWS: &[&str] = &["sys_livepatch", "kmem_livepatch"];
+const TRACEPOINTS: &str = "kmem_tracepoints";
 
 /// True if an enabled ftrace_ops patches every function. Computed over all hooks
 /// before the per-hook checks.
@@ -174,6 +183,21 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
                 NF_MEMORY,
                 &[("hook", "hook_ref"), ("entry_hook", "entry_hook_ref")],
                 "hook function",
+            );
+        }
+        HookClass::Tracepoint => {
+            check_tracepoint_call(hook);
+            check_code(
+                hook,
+                TRACEPOINTS,
+                &[("probe", "probe_ref")],
+                "tracepoint probe",
+            );
+            check_code(
+                hook,
+                TRACEPOINTS,
+                &[("static_call", "static_call_ref")],
+                "static call target",
             );
         }
         _ => {}
@@ -296,6 +320,26 @@ fn code_pairs<'a>(
             .map(|e| pair(e, d, r))
             .collect(),
         _ => vec![pair(raw, display, reference)],
+    }
+}
+
+/// The kernel points a tracepoint's static call at its only probe, or at its
+/// iterator; anything else was patched in.
+fn check_tracepoint_call(hook: &mut Hook) {
+    let patched = hook
+        .observations
+        .iter()
+        .filter(|o| o.source == TRACEPOINTS)
+        .find(|o| o.raw["static_call_matches"].as_bool() == Some(false));
+    if let Some(o) = patched {
+        let why = format!(
+            "tracepoint {}'s static call jumps to {}, but its {} probes need {}",
+            o.raw["tracepoint"].as_str().unwrap_or("?"),
+            o.raw["static_call"].as_str().unwrap_or("?"),
+            o.raw["probes"].as_u64().unwrap_or(0),
+            o.raw["static_call_expected"].as_str().unwrap_or("?"),
+        );
+        mark_inconsistent(hook, why);
     }
 }
 
@@ -785,6 +829,48 @@ mod tests {
         assert_eq!(
             h.flags,
             vec![Flag::UnbackedCode("0xffffffffc0de0000".into())]
+        );
+    }
+
+    fn tp(matches: bool, call_backing: &str) -> (&'static str, serde_json::Value) {
+        (
+            TRACEPOINTS,
+            json!({
+                "tracepoint": "sched_process_fork", "probes": 1,
+                "probe": "hgn_tp [hgn_hook]",
+                "probe_ref": {"backing": "kallsyms", "module": "hgn_hook"},
+                "static_call": "hgn_hijack [hgn_hook]",
+                "static_call_ref": {"backing": call_backing, "module": "hgn_hook"},
+                "static_call_expected": "hgn_tp [hgn_hook]",
+                "static_call_matches": matches,
+            }),
+        )
+    }
+
+    #[test]
+    fn tracepoint_static_call_must_match_its_probes() {
+        let mut h = hook_of(HookClass::Tracepoint, &[tp(true, "kallsyms")]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
+
+        let mut h = hook_of(HookClass::Tracepoint, &[tp(false, "kallsyms")]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.props["inconsistency"],
+            "tracepoint sched_process_fork's static call jumps to hgn_hijack [hgn_hook], \
+             but its 1 probes need hgn_tp [hgn_hook]"
+        );
+    }
+
+    #[test]
+    fn tracepoint_code_in_hidden_module_is_flagged() {
+        let mut h = hook_of(HookClass::Tracepoint, &[tp(false, "module_memory_only")]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.flags,
+            vec![Flag::UnbackedCode("hgn_hijack [hgn_hook]".into())]
         );
     }
 

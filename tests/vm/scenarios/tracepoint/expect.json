@@ -1,0 +1,34 @@
+{
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "module's own probe on sched_process_fork; the static call goes straight to it",
+      "match": {"class": "tracepoint", "ref_kind": "other", "ref_value": "tp:sched_process_fork hgn_tp_probe [hgn_hook]"},
+      "expect": {
+        "sources_include": ["kmem_tracepoints"],
+        "observations_include": [{"tracepoint": "sched_process_fork", "static_call": "hgn_tp_probe [hgn_hook]", "static_call_matches": true}],
+        "verdict_in": ["unexplained"],
+        "flags_exclude": ["unbacked_code"]
+      }
+    },
+    {
+      "desc": "static call of a tracepoint with no probes patched to the module's function",
+      "match": {"class": "tracepoint", "ref_kind": "other", "ref_value": "tp:sched_kthread_stop_ret"},
+      "expect": {
+        "observations_include": [{"probes": 0, "static_call": "hgn_tp_hijack [hgn_hook]", "static_call_matches": false}],
+        "verdict_in": ["inconsistent"],
+        "flags_exclude": ["unbacked_code"]
+      }
+    },
+    {
+      "desc": "trace event enabled through tracefs",
+      "match": {"class": "tracepoint", "ref_kind": "other", "ref_value": "tp:sched_process_exec trace_event_raw_event_sched_process_exec"},
+      "expect": {"verdict_in": ["unexplained"], "flags_exclude": ["unbacked_code"]}
+    },
+    {
+      "desc": "perf-based BPF tracepoint program (probe named after the event or its class, by kernel)",
+      "match": {"class": "tracepoint", "raw": {"tracepoint": "sched_process_exit"}},
+      "expect": {"verdict_in": ["unexplained"], "flags_exclude": ["unbacked_code"]}
+    }
+  ]
+}

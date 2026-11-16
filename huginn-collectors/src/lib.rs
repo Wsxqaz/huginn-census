@@ -33,5 +33,6 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(tracefs::DynamicEvents),
         Box::new(tracefs::KprobesList),
         Box::new(kmem::kprobes::KmemKprobes),
+        Box::new(kmem::tracepoints::KmemTracepoints),
     ]
 }

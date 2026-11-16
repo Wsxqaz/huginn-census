@@ -3,8 +3,11 @@
  * Test fixture: hooks do_unlinkat through ftrace the way ftrace-based rootkits
  * hook syscalls, with nf=1 also adds a netfilter hook on ipv4 local_in in the
  * initial namespace, with kp=1 a kprobe and a kretprobe on vfs_rmdir (one
- * address, so the kernel aggregates them), and with hide=1 unlinks itself from the module list the way
- * they hide from lsmod. The hooks do nothing. Built and loaded only inside
+ * address, so the kernel aggregates them), with tp=1 a probe on the
+ * sched_process_fork tracepoint, with tpcall=1 points the static call of the
+ * unused sched_kthread_stop_ret tracepoint at its own function without
+ * registering a probe, and with hide=1 unlinks itself from the module list the
+ * way they hide from lsmod. The hooks do nothing. Built and loaded only inside
  * disposable test VMs.
  */
 #include <linux/ftrace.h>
@@ -12,7 +15,9 @@
 #include <linux/module.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
+#include <linux/static_call.h>
 #include <linux/string.h>
+#include <linux/tracepoint.h>
 #include <net/net_namespace.h>
 
 static bool hide;
@@ -26,6 +31,14 @@ MODULE_PARM_DESC(nf, "also register a netfilter hook on ipv4 local_in");
 static bool kp;
 module_param(kp, bool, 0444);
 MODULE_PARM_DESC(kp, "also register a kprobe and a kretprobe on vfs_rmdir");
+
+static bool tp;
+module_param(tp, bool, 0444);
+MODULE_PARM_DESC(tp, "also register a probe on the sched_process_fork tracepoint");
+
+static bool tpcall;
+module_param(tpcall, bool, 0444);
+MODULE_PARM_DESC(tpcall, "also patch the static call of the sched_kthread_stop_ret tracepoint");
 
 static void notrace hgn_callback(unsigned long ip, unsigned long parent_ip,
 				 struct ftrace_ops *op, struct ftrace_regs *fregs)
@@ -83,6 +96,66 @@ static int hgn_register_kprobes(void)
 	return err;
 }
 
+static void hgn_tp_probe(void *data, struct task_struct *parent,
+			 struct task_struct *child)
+{
+}
+
+static void hgn_tp_hijack(void *data, int ret)
+{
+}
+
+static struct tracepoint *hgn_fork_tp, *hgn_stop_tp;
+
+static void hgn_find_tp(struct tracepoint *t, void *priv)
+{
+	if (!strcmp(t->name, "sched_process_fork"))
+		hgn_fork_tp = t;
+	if (!strcmp(t->name, "sched_kthread_stop_ret"))
+		hgn_stop_tp = t;
+}
+
+/*
+ * The tracepoint's static branch stays off, so nothing ever calls the patched
+ * static call.
+ */
+static int hgn_patch_call(void *func)
+{
+	if (!hgn_stop_tp || !hgn_stop_tp->static_call_key)
+		return -ENOENT;
+	__static_call_update(hgn_stop_tp->static_call_key,
+			     hgn_stop_tp->static_call_tramp, func);
+	return 0;
+}
+
+static int hgn_register_tp(void)
+{
+	int err = 0;
+
+	for_each_kernel_tracepoint(hgn_find_tp, NULL);
+	if (tp) {
+		if (!hgn_fork_tp)
+			return -ENOENT;
+		err = tracepoint_probe_register(hgn_fork_tp, hgn_tp_probe, NULL);
+		if (err)
+			return err;
+	}
+	if (tpcall) {
+		err = hgn_patch_call(hgn_tp_hijack);
+		if (err && tp)
+			tracepoint_probe_unregister(hgn_fork_tp, hgn_tp_probe, NULL);
+	}
+	return err;
+}
+
+static void hgn_unregister_tp(void)
+{
+	if (tpcall)
+		hgn_patch_call(hgn_stop_tp->iterator);
+	if (tp)
+		tracepoint_probe_unregister(hgn_fork_tp, hgn_tp_probe, NULL);
+}
+
 static int __init hgn_init(void)
 {
 	int err = ftrace_set_filter(&hgn_ops, target, strlen(target), 0);
@@ -108,6 +181,19 @@ static int __init hgn_init(void)
 			return err;
 		}
 	}
+	if (tp || tpcall) {
+		err = hgn_register_tp();
+		if (err) {
+			if (kp) {
+				unregister_kretprobe(&hgn_krp);
+				unregister_kprobe(&hgn_kp);
+			}
+			if (nf)
+				nf_unregister_net_hook(&init_net, &hgn_nf_ops);
+			unregister_ftrace_function(&hgn_ops);
+			return err;
+		}
+	}
 	if (hide)
 		list_del_init(&THIS_MODULE->list);
 	return 0;
@@ -115,6 +201,8 @@ static int __init hgn_init(void)
 
 static void __exit hgn_exit(void)
 {
+	if (tp || tpcall)
+		hgn_unregister_tp();
 	if (kp) {
 		unregister_kretprobe(&hgn_krp);
 		unregister_kprobe(&hgn_kp);
@@ -127,4 +215,4 @@ static void __exit hgn_exit(void)
 module_init(hgn_init);
 module_exit(hgn_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("huginn test fixture: ftrace, netfilter and kprobe hooks, optionally unlinked");
+MODULE_DESCRIPTION("huginn test fixture: ftrace, netfilter, kprobe and tracepoint hooks, optionally unlinked");

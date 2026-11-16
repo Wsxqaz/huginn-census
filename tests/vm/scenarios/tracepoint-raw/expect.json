@@ -1,0 +1,10 @@
+{
+  "only_distros": ["fedora44"],
+  "hooks": [
+    {
+      "desc": "BPF raw tracepoint (probe named after the event class), with the program's id read from its link or program",
+      "match": {"class": "tracepoint", "raw": {"tracepoint": "sched_process_free"}},
+      "expect": {"observations_exclude": [{"bpf_prog_id": null}], "flags_exclude": ["unbacked_code"]}
+    }
+  ]
+}

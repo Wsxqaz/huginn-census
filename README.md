@@ -94,6 +94,7 @@ host really is. See also `man ./dist/huginn.8`.
 | livepatches and the functions they replace | `kmem_livepatch` | `klp_patches`, read from kernel memory | – |
 | netfilter hooks | `nfnetlink_hooks` | `NFNL_SUBSYS_HOOK` dump, per family/hook, in every network namespace | – |
 | netfilter hooks | `kmem_nf_hooks` | each namespace's `nf_hook_entries` tables, read from kernel memory | – |
+| tracepoint probes and static calls | `kmem_tracepoints` | every `struct tracepoint` (core kernel and each module), read from kernel memory | – |
 | fanotify listeners | `proc_fanotify` | fanotify fds in `/proc/*/fdinfo` | – |
 
 **Source groups.** Collectors that read the same kernel structure share a
@@ -153,6 +154,17 @@ They need `CONFIG_PROC_KCORE`, `CONFIG_DEBUG_INFO_BTF` and
   A patch that removed its sysfs directory is still registered and applied,
   and is `Inconsistent`. Each patch lists the functions it replaces and the
   code that replaces them.
+- **Tracepoints** have no user-space listing of their probes. huginn reads
+  each tracepoint's probe array, in the core kernel and in every module
+  (hidden ones included), and names each probe: trace events
+  (`trace_event_raw_event_*`), perf (`perf_trace_*`), BPF raw tracepoints
+  (`__bpf_trace_*`, with the program's id), or a module's own function, which
+  makes that module the owner. Each probe is its own hook, keyed
+  `tp:<tracepoint> <probe>`. A tracepoint's call site jumps through a static
+  call that the kernel points at its only probe, or at its iterator; one
+  pointing anywhere else was patched to run code no probe list shows, and is
+  `Inconsistent` (reported as `tp:<tracepoint>` if it has no probes). Probes
+  and static call targets kallsyms can't name get `UnbackedCode`.
 
 Code in a module that unlinked itself is still named, from the module's own
 symbol table, the same one the kernel's `%ps` uses.
@@ -160,7 +172,8 @@ symbol table, the same one the kernel's `%ps` uses.
 **Groups column.** The groups (A, B, C, E) exist only for BPF. A dash means the
 collector has no independent view from another group. Modules, ftrace,
 kprobes, netfilter and livepatches are cross-checked collector by collector
-instead, as described above.
+instead, as described above. Tracepoints have one view, checked against the
+kernel's own static call rule.
 
 **Read-only.** huginn does not load BPF programs, add probes, write to kernel
 interfaces, or load modules. Kernel memory is only read, through
@@ -185,8 +198,9 @@ Flags add detail:
   `kernel.bpf_stats_enabled=1`, because the run counters don't advance
   otherwise.
 - `OutOfTree` / `UnsignedModule`: from the kernel module taint letters.
-- `UnbackedCode`: an ftrace callback, netfilter hook, kprobe handler or
-  livepatch function points at code kallsyms doesn't name.
+- `UnbackedCode`: an ftrace callback, netfilter hook, kprobe handler,
+  tracepoint probe or static call, or livepatch function points at code
+  kallsyms doesn't name.
 
 ## Building
 
@@ -236,8 +250,7 @@ PLAN.md             design notes and milestones
   is not yet joined back to the BPF program or link that installed it.
 - **Netdev netfilter hooks are not read.** Ingress and egress hooks hang off
   each `net_device`; neither netfilter collector reads them yet.
-- **More kernel structures to walk:** tracepoint probes, LSM hooks, notifier
-  chains.
+- **More kernel structures to walk:** LSM hooks, notifier chains.
 - **No load-time event view.** Source group D (BPF LSM ledger,
   `PERF_RECORD_BPF_EVENT`) is not collected.
 - **No liveness heartbeat.** `NotFiring` relies on the kernel's run counters,
