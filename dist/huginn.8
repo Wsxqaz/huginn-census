@@ -106,7 +106,8 @@ Kernel module lacks a valid cryptographic signature.
 .TP
 .B UnbackedCode
 An ftrace callback, netfilter hook function, kprobe handler, tracepoint probe
-or static call target, LSM hook, or livepatch replacement function points at code kallsyms doesn't name: memory of a module hidden from the module list, or memory no module
+or static call target, LSM hook, notifier callback, or livepatch replacement
+function points at code kallsyms doesn't name: memory of a module hidden from the module list, or memory no module
 covers at all.
 .SH SOURCE GROUPS
 huginn reads from five independent kernel structures.  A hook visible in some
@@ -146,6 +147,8 @@ LSM hooks are read from \fBstatic_calls_table\fR (6.12+) or
 \fBsecurity_hook_heads\fR; a hook in a loadable module, a static call that
 doesn't target the claiming LSM's function, or an unclaimed slot that is
 turned on is flagged.
+Callbacks on well-known notifier chains (keyboard, module, netdev and others)
+are read from kernel memory and attributed to their module.
 .SH FILES
 .TP
 .B /proc/kallsyms
@@ -169,7 +172,7 @@ Loaded modules, from their sysfs kobjects.
 .B /proc/kcore
 Kernel memory, read only, to walk \fBmodules\fR, \fBmod_tree\fR,
 \fBftrace_ops_list\fR, \fBkprobe_table\fR, \fBklp_patches\fR, netfilter hook
-tables, tracepoints and LSM hook tables.  Struct layouts come from
+tables, tracepoints, LSM hook tables and notifier chains.  Struct layouts come from
 \fB/sys/kernel/btf/vmlinux\fR and addresses from \fB/proc/kallsyms\fR.
 .SH EXIT STATUS
 .TP

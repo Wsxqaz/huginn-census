@@ -18,9 +18,6 @@
 //! Netdev ingress/egress hooks live on each `net_device` and are not walked yet;
 //! `nfnetlink_hooks` doesn't query them either.
 
-use std::fs;
-use std::os::unix::fs::MetadataExt;
-
 use huginn_core::{CollectError, Collector, HookClass, KernelRef, Observed, SourceGroup};
 use serde_json::json;
 
@@ -28,7 +25,6 @@ use super::btf::BtfError;
 use super::{CodeRef, Kmem};
 use crate::nfnetlink::{QUERIED_NETNS, hooknum_name, nft_family_name};
 
-const MAX_NETNS: usize = 65536;
 const MAX_ENTRIES: u64 = 4096;
 
 /// (family name as nfnetlink_hooks prints it, `netns_nf` member).
@@ -43,8 +39,6 @@ const TABLES: &[(&str, &str)] = &[
 type Field = (u64, u32, u32);
 
 struct Layout {
-    net_list: u64,
-    net_inum: u64,
     /// (family, offset of the pointer array in `struct net`, hook count).
     tables: Vec<(&'static str, u64, u32)>,
     num_entries: u64,
@@ -81,8 +75,6 @@ fn layout(k: &Kmem) -> Result<Layout, String> {
         return Err("struct net has no netfilter hook tables (CONFIG_NETFILTER off)".into());
     }
     Ok(Layout {
-        net_list: b.offset_of("net", "list").map_err(e)?,
-        net_inum: b.offset_of("net", "ns.inum").map_err(e)?,
         tables,
         num_entries: b
             .offset_of("nf_hook_entries", "num_hook_entries")
@@ -144,29 +136,10 @@ pub struct NfHook {
 /// could not be.
 pub fn walk(k: &'static Kmem) -> Result<(Vec<NfHook>, Vec<String>), String> {
     let l = layout(k)?;
-    let head = k.global("net_namespace_list")?;
-    let nets = super::list_nodes(&k.kcore, head, MAX_NETNS)?;
-    // The same rule nfnetlink_hooks uses, so host keys agree.
-    let host = match fs::metadata("/proc/1/ns/net") {
-        Ok(m) => Some(m.ino()),
-        Err(_) => k
-            .global("init_net")
-            .ok()
-            .and_then(|a| k.kcore.u32(a + l.net_inum).ok())
-            .map(u64::from),
-    };
-
+    let (nets, mut gaps) = k.net_namespaces()?;
     let mut out = Vec::new();
-    let mut gaps = Vec::new();
-    for node in nets {
-        let net = node - l.net_list;
-        let netns = match k.kcore.u32(net + l.net_inum) {
-            Ok(i) => i as u64,
-            Err(e) => {
-                gaps.push(format!("struct net {net:#x}: {e}"));
-                continue;
-            }
-        };
+    for ns in nets {
+        let (net, netns) = (ns.addr, ns.inum);
         for &(family, off, count) in &l.tables {
             for hooknum in 0..count {
                 let at = format!("netns {netns} {family}/{}", hooknum_name(family, hooknum));
@@ -180,7 +153,7 @@ pub fn walk(k: &'static Kmem) -> Result<(Vec<NfHook>, Vec<String>), String> {
                 };
                 let ctx = Ctx {
                     netns,
-                    host: Some(netns) == host,
+                    host: ns.host,
                     family,
                     hooknum,
                 };

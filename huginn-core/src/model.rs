@@ -15,6 +15,7 @@ pub enum HookClass {
     Uprobe,
     Tracepoint,
     Lsm,
+    Notifier,
     Netfilter,
     BpfLsm,
     Audit,

@@ -8,11 +8,13 @@
  * unused sched_kthread_stop_ret tracepoint at its own function without
  * registering a probe, with lsm_table=<address of static_calls_table> (6.12+)
  * claims a free file_open slot of the LSM static call table the way a rootkit
- * would, and with hide=1 unlinks itself from the module list the way they hide
+ * would, with nb=1 a keyboard notifier and a module notifier (a keylogger's
+ * and a module-tamperer's way in), and with hide=1 unlinks itself from the module list the way they hide
  * from lsmod. The hooks do nothing. Built and loaded only inside
  * disposable test VMs.
  */
 #include <linux/ftrace.h>
+#include <linux/keyboard.h>
 #include <linux/kprobes.h>
 #include <linux/lsm_hooks.h>
 #include <linux/module.h>
@@ -42,6 +44,10 @@ MODULE_PARM_DESC(tp, "also register a probe on the sched_process_fork tracepoint
 static bool tpcall;
 module_param(tpcall, bool, 0444);
 MODULE_PARM_DESC(tpcall, "also patch the static call of the sched_kthread_stop_ret tracepoint");
+
+static bool nb;
+module_param(nb, bool, 0444);
+MODULE_PARM_DESC(nb, "also register a keyboard notifier and a module notifier");
 
 static unsigned long lsm_table;
 module_param(lsm_table, ulong, 0444);
@@ -163,6 +169,42 @@ static void hgn_unregister_tp(void)
 		tracepoint_probe_unregister(hgn_fork_tp, hgn_tp_probe, NULL);
 }
 
+static int hgn_kbd(struct notifier_block *nb, unsigned long action, void *data)
+{
+	return NOTIFY_OK;
+}
+
+static int hgn_mod(struct notifier_block *nb, unsigned long action, void *data)
+{
+	return NOTIFY_OK;
+}
+
+static struct notifier_block hgn_kbd_nb = { .notifier_call = hgn_kbd };
+static struct notifier_block hgn_mod_nb = { .notifier_call = hgn_mod };
+
+static int hgn_register_nb(void)
+{
+	int err;
+
+	if (!nb)
+		return 0;
+	err = register_keyboard_notifier(&hgn_kbd_nb);
+	if (err)
+		return err;
+	err = register_module_notifier(&hgn_mod_nb);
+	if (err)
+		unregister_keyboard_notifier(&hgn_kbd_nb);
+	return err;
+}
+
+static void hgn_unregister_nb(void)
+{
+	if (!nb)
+		return;
+	unregister_module_notifier(&hgn_mod_nb);
+	unregister_keyboard_notifier(&hgn_kbd_nb);
+}
+
 #ifdef MAX_LSM_COUNT
 static int hgn_lsm_file_open(struct file *file)
 {
@@ -251,7 +293,12 @@ static int __init hgn_init(void)
 			return err;
 		}
 	}
-	err = hgn_lsm_take();
+	err = hgn_register_nb();
+	if (!err) {
+		err = hgn_lsm_take();
+		if (err)
+			hgn_unregister_nb();
+	}
 	if (err) {
 		if (tp || tpcall)
 			hgn_unregister_tp();
@@ -272,6 +319,7 @@ static int __init hgn_init(void)
 static void __exit hgn_exit(void)
 {
 	hgn_lsm_release();
+	hgn_unregister_nb();
 	if (tp || tpcall)
 		hgn_unregister_tp();
 	if (kp) {
@@ -286,4 +334,4 @@ static void __exit hgn_exit(void)
 module_init(hgn_init);
 module_exit(hgn_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("huginn test fixture: ftrace, netfilter, kprobe, tracepoint and LSM hooks, optionally unlinked");
+MODULE_DESCRIPTION("huginn test fixture: ftrace, netfilter, kprobe, tracepoint, LSM and notifier hooks, optionally unlinked");

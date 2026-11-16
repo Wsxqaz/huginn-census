@@ -88,6 +88,10 @@
 //! - a hook function or static call target kallsyms can't name →
 //!   `Inconsistent` and `Flag::UnbackedCode`.
 //!
+//! For `Notifier` hooks, `kmem_notifiers` (callbacks on well-known notifier
+//! chains, one hook per chain and owning module): a callback kallsyms can't
+//! name → `Inconsistent` and `Flag::UnbackedCode`.
+//!
 //! # NotFiring / heartbeat
 //! A BPF prog with `run_cnt == 0` and `run_time_ns == 0` has never been
 //! triggered since it was loaded.  This may indicate a misconfigured hook or
@@ -138,6 +142,7 @@ const GENERATED: &[&str] = &["bpf", "__builtin__ftrace", "__builtin__kprobes"];
 const LIVEPATCH_VIEWS: &[&str] = &["sys_livepatch", "kmem_livepatch"];
 const TRACEPOINTS: &str = "kmem_tracepoints";
 const LSM: &str = "kmem_lsm";
+const NOTIFIERS: &str = "kmem_notifiers";
 
 /// True if an enabled ftrace_ops patches every function. Computed over all hooks
 /// before the per-hook checks.
@@ -225,6 +230,12 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
                 "LSM hook function",
             );
         }
+        HookClass::Notifier => check_code(
+            hook,
+            NOTIFIERS,
+            &[("/callbacks/*/func", "/callbacks/*/func_ref")],
+            "notifier callback",
+        ),
         _ => {}
     }
     check_not_firing(hook);
@@ -1002,6 +1013,29 @@ mod tests {
             h.props["inconsistency"],
             "file_open slot 1: apparmor hook evil [rk] is in module rk, but LSMs are built in; \
              file_open slot 1: apparmor entry evil [rk] is on this hook's list but points at another"
+        );
+    }
+
+    #[test]
+    fn notifier_callback_in_hidden_module_is_flagged() {
+        let cb = |backing: &str| {
+            json!({"chain": "keyboard_notifier_list", "callbacks": [
+                {"func": "hgn_kbd [hgn_hook]", "func_ref": {"backing": backing, "module": "hgn_hook"}},
+            ]})
+        };
+        let mut h = hook_of(HookClass::Notifier, &[(NOTIFIERS, cb("kallsyms"))]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_ne!(h.verdict, Verdict::Inconsistent);
+
+        let mut h = hook_of(
+            HookClass::Notifier,
+            &[(NOTIFIERS, cb("module_memory_only"))],
+        );
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.flags,
+            vec![Flag::UnbackedCode("hgn_kbd [hgn_hook]".into())]
         );
     }
 

@@ -19,10 +19,12 @@ pub mod livepatch;
 pub mod lsm;
 pub mod modules;
 pub mod netfilter;
+pub mod notifiers;
 pub mod tracepoints;
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Mutex, OnceLock};
 
 use huginn_core::CollectError;
@@ -109,6 +111,41 @@ impl Kmem {
         }
     }
 
+    /// Every network namespace on `net_namespace_list`, and the parts that
+    /// could not be read.
+    pub fn net_namespaces(&self) -> Result<(Vec<NetNs>, Vec<String>), String> {
+        const MAX_NETNS: usize = 65536;
+        let b = &self.btf;
+        let e = |e: btf::BtfError| e.to_string();
+        let list = b.offset_of("net", "list").map_err(e)?;
+        let inum = b.offset_of("net", "ns.inum").map_err(e)?;
+        let head = self.global("net_namespace_list")?;
+        let nodes = list_nodes(&self.kcore, head, MAX_NETNS)?;
+        // The rule nfnetlink_hooks uses for the host, so host keys agree.
+        let host = match fs::metadata("/proc/1/ns/net") {
+            Ok(m) => Some(m.ino()),
+            Err(_) => self
+                .global("init_net")
+                .ok()
+                .and_then(|a| self.kcore.u32(a + inum).ok())
+                .map(u64::from),
+        };
+        let mut out = Vec::new();
+        let mut gaps = Vec::new();
+        for node in nodes {
+            let addr = node - list;
+            match self.kcore.u32(addr + inum) {
+                Ok(i) => out.push(NetNs {
+                    addr,
+                    inum: i as u64,
+                    host: Some(i as u64) == host,
+                }),
+                Err(err) => gaps.push(format!("struct net {addr:#x}: {err}")),
+            }
+        }
+        Ok((out, gaps))
+    }
+
     /// `bpf_prog->aux->id`.
     pub fn bpf_prog_id(&self, prog: u64) -> Result<u32, String> {
         let b = &self.btf;
@@ -191,6 +228,14 @@ impl Kmem {
             backing: Backing::None,
         }
     }
+}
+
+pub struct NetNs {
+    /// `struct net *`.
+    pub addr: u64,
+    pub inum: u64,
+    /// The namespace of PID 1.
+    pub host: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

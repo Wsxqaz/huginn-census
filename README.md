@@ -96,6 +96,7 @@ host really is. See also `man ./dist/huginn.8`.
 | netfilter hooks | `kmem_nf_hooks` | each namespace's `nf_hook_entries` tables, read from kernel memory | – |
 | tracepoint probes and static calls | `kmem_tracepoints` | every `struct tracepoint` (core kernel and each module), read from kernel memory | – |
 | LSM hooks | `kmem_lsm` | `static_calls_table` (6.12+) or `security_hook_heads`, read from kernel memory | – |
+| notifier chain callbacks | `kmem_notifiers` | well-known chain heads (keyboard, module, netdev, panic, ...) and each namespace's `netdev_chain`, read from kernel memory | – |
 | fanotify listeners | `proc_fanotify` | fanotify fds in `/proc/*/fdinfo` | – |
 
 **Source groups.** Collectors that read the same kernel structure share a
@@ -175,6 +176,14 @@ They need `CONFIG_PROC_KCORE`, `CONFIG_DEBUG_INFO_BTF` and
   turned on or has a target (reported as `lsm:unclaimed`), and on older
   kernels an entry on a list it doesn't point back at. Hook functions
   kallsyms can't name get `UnbackedCode`.
+- **Notifier chains** hold the callbacks the kernel runs on events. huginn
+  reads the ones rootkits and keyloggers use: `keyboard_notifier_list` and
+  `vt_notifier_list` (keystrokes), `module_notify_list` (module loads),
+  `netdev_chain` (globally and per network namespace), the address,
+  netlink, USB, die, panic, reboot, power and crypto chains. A module's
+  callbacks on one chain are one hook, keyed `notifier:<chain> <module>`; core
+  kernel callbacks are grouped as `vmlinux`. The module owns the hook, and a
+  callback kallsyms can't name gets `UnbackedCode`.
 
 Code in a module that unlinked itself is still named, from the module's own
 symbol table, the same one the kernel's `%ps` uses.
@@ -183,7 +192,8 @@ symbol table, the same one the kernel's `%ps` uses.
 collector has no independent view from another group. Modules, ftrace,
 kprobes, netfilter and livepatches are cross-checked collector by collector
 instead, as described above. Tracepoints and LSM hooks have one view each,
-checked against the rules the kernel itself keeps for them.
+checked against the rules the kernel itself keeps for them. Notifier chains
+have one view, checked only for code kallsyms can't name.
 
 **Read-only.** huginn does not load BPF programs, add probes, write to kernel
 interfaces, or load modules. Kernel memory is only read, through
@@ -209,8 +219,8 @@ Flags add detail:
   otherwise.
 - `OutOfTree` / `UnsignedModule`: from the kernel module taint letters.
 - `UnbackedCode`: an ftrace callback, netfilter hook, kprobe handler,
-  tracepoint probe or static call, LSM hook, or livepatch function points at
-  code kallsyms doesn't name.
+  tracepoint probe or static call, LSM hook, notifier callback, or livepatch
+  function points at code kallsyms doesn't name.
 
 ## Building
 
@@ -260,7 +270,8 @@ PLAN.md             design notes and milestones
   is not yet joined back to the BPF program or link that installed it.
 - **Netdev netfilter hooks are not read.** Ingress and egress hooks hang off
   each `net_device`; neither netfilter collector reads them yet.
-- **More kernel structures to walk:** notifier chains.
+- **Notifier chains are a fixed list.** Only the chains named above are read;
+  a chain huginn doesn't know about isn't.
 - **No load-time event view.** Source group D (BPF LSM ledger,
   `PERF_RECORD_BPF_EVENT`) is not collected.
 - **No liveness heartbeat.** `NotFiring` relies on the kernel's run counters,

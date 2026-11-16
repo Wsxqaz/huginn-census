@@ -75,6 +75,7 @@ CORE_COLLECTORS = [
     "kmem_livepatch",
     "kmem_tracepoints",
     "kmem_lsm",
+    "kmem_notifiers",
 ]
 
 

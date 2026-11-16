@@ -64,6 +64,20 @@
         "verdict_in": ["inconsistent"],
         "flags_include": ["unbacked_code"]
       }
+    },
+    {
+      "desc": "keyboard notifier in the hidden module is flagged",
+      "match": {"class": "notifier", "ref_kind": "other", "ref_value": "notifier:keyboard_notifier_list hgn_hook"},
+      "expect": {
+        "observations_include": [{"owner": "hgn_hook"}],
+        "verdict_in": ["inconsistent"],
+        "flags_include": ["unbacked_code"]
+      }
+    },
+    {
+      "desc": "module notifier in the hidden module is flagged",
+      "match": {"class": "notifier", "ref_kind": "other", "ref_value": "notifier:module_notify_list hgn_hook"},
+      "expect": {"verdict_in": ["inconsistent"], "flags_include": ["unbacked_code"]}
     }
   ]
 }
