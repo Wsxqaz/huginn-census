@@ -1,0 +1,18 @@
+{
+  "only_distros": ["fedora44"],
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "hook rewritten in place: the entry's function differs from the nf_hook_ops it registered",
+      "match": {"class": "netfilter", "ref_kind": "function", "ref_value": "hgn_nf_orig [hgn_hook]"},
+      "expect": {
+        "sources_include": ["nfnetlink_hooks", "kmem_nf_hooks"],
+        "observations_include": [
+          {"family": "ipv4", "hook_name": "local_in", "hook": "hgn_nf_orig [hgn_hook]", "entry_hook": "hgn_nf_patched [hgn_hook]", "entry_matches_ops": false}
+        ],
+        "verdict_in": ["inconsistent"],
+        "flags_exclude": ["unbacked_code"]
+      }
+    }
+  ]
+}

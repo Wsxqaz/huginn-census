@@ -1,0 +1,16 @@
+{
+  "only_distros": ["fedora44"],
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "hook hidden from the nfnetlink dump is still in the namespace's hook table",
+      "match": {"class": "netfilter", "ref_kind": "function", "ref_value": "hgn_nf_hook [hgn_hook]"},
+      "expect": {
+        "sources_include": ["kmem_nf_hooks"],
+        "sources_exclude": ["nfnetlink_hooks"],
+        "observations_include": [{"family": "ipv4", "hook_name": "local_in", "nfnetlink_queried": true}],
+        "verdict_in": ["inconsistent"]
+      }
+    }
+  ]
+}

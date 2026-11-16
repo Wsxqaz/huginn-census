@@ -1,0 +1,14 @@
+{
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "kprobe hidden from kprobes/list is still in kprobe_table and dynamic_events",
+      "match": {"class": "kprobe", "ref_kind": "function", "ref_value": "vfs_rmdir"},
+      "expect": {
+        "sources_include": ["kmem_kprobes", "tracefs_dynamic_events"],
+        "sources_exclude": ["tracefs_kprobes_list"],
+        "verdict_in": ["inconsistent"]
+      }
+    }
+  ]
+}

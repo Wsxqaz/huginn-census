@@ -1,0 +1,14 @@
+{
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "ftrace site unlinked from ftrace_ops_list stays patched in enabled_functions with no ops covering it",
+      "match": {"class": "ftrace", "ref_kind": "function", "ref_value": "do_unlinkat"},
+      "expect": {
+        "sources_include": ["tracefs_enabled_functions"],
+        "sources_exclude": ["kmem_ftrace_ops"],
+        "verdict_in": ["inconsistent"]
+      }
+    }
+  ]
+}

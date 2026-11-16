@@ -1,0 +1,14 @@
+{
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "prog removed from prog_idr is gone from the idr walk but still in kallsyms and held by a process",
+      "match": {"class": "bpf_prog", "raw": {"prog_name": "hgn_sockf"}},
+      "expect": {
+        "groups_include": ["B", "C"],
+        "groups_exclude": ["A"],
+        "verdict_in": ["inconsistent"]
+      }
+    }
+  ]
+}
