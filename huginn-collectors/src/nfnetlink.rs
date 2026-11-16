@@ -45,7 +45,7 @@ const NLMSG_ERROR: u16 = 2;
 // nfnetlink hook attributes (nfnetlink_hook.h)
 const NFNLA_HOOK_HOOKNUM: u16 = 1;
 const NFNLA_HOOK_PRIORITY: u16 = 2;
-// const NFNLA_HOOK_DEV: u16 = 3; // not used (skipping NETDEV family)
+const NFNLA_HOOK_DEV: u16 = 3;
 const NFNLA_HOOK_FUNCTION_NAME: u16 = 4;
 const NFNLA_HOOK_MODULE_NAME: u16 = 5;
 const NFNLA_HOOK_CHAIN_INFO: u16 = 6;
@@ -79,6 +79,9 @@ const NF_INET_HOOK_NAMES: &[&str] = &[
     "post_routing",
 ];
 const NF_ARP_HOOK_NAMES: &[&str] = &["in", "out", "forward"];
+/// NFPROTO_NETDEV hooks hang off one device each, so they are queried per device.
+const NFPROTO_NETDEV: u8 = 5;
+const NF_NETDEV_HOOK_NAMES: &[&str] = &["ingress", "egress"];
 
 // ── raw netlink helpers ───────────────────────────────────────────────────
 
@@ -94,15 +97,21 @@ fn nl_align(n: usize) -> usize {
     (n + 3) & !3
 }
 
-/// Build a NFNL_MSG_HOOK_GET NLM_F_DUMP request for (family, hooknum).
-fn build_hook_get(family: u8, hooknum: u32, seq: u32) -> Vec<u8> {
+/// Build a NFNL_MSG_HOOK_GET NLM_F_DUMP request for (family, hooknum), and for
+/// netdev hooks the device.
+fn build_hook_get(family: u8, hooknum: u32, dev: Option<&str>, seq: u32) -> Vec<u8> {
     // NLA: NFNLA_HOOK_HOOKNUM = BE32
     let hooknum_be = hooknum.to_be();
     let nla_payload = hooknum_be.to_ne_bytes(); // already BE
     let nla_len = (NLA_HDRLEN + nla_payload.len()) as u16;
     let nla_padded = nl_align(nla_payload.len());
+    // NLA: NFNLA_HOOK_DEV = NUL-terminated name
+    let dev_payload: Option<Vec<u8>> = dev.map(|d| [d.as_bytes(), &[0]].concat());
+    let dev_len = dev_payload
+        .as_ref()
+        .map_or(0, |p| NLA_HDRLEN + nl_align(p.len()));
 
-    let msg_len = NLMSG_HDRLEN + NFGENMSG_LEN + NLA_HDRLEN + nla_padded;
+    let msg_len = NLMSG_HDRLEN + NFGENMSG_LEN + NLA_HDRLEN + nla_padded + dev_len;
     let msg_type = (NFNL_SUBSYS_HOOK << 8) | NFNL_MSG_HOOK_GET;
 
     let mut buf = vec![0u8; msg_len];
@@ -122,6 +131,12 @@ fn build_hook_get(family: u8, hooknum: u32, seq: u32) -> Vec<u8> {
     buf[nla_off..nla_off + 2].copy_from_slice(&nla_len.to_ne_bytes());
     buf[nla_off + 2..nla_off + 4].copy_from_slice(&NFNLA_HOOK_HOOKNUM.to_ne_bytes());
     buf[nla_off + 4..nla_off + 4 + nla_payload.len()].copy_from_slice(&nla_payload);
+    if let Some(p) = dev_payload {
+        let off = nla_off + NLA_HDRLEN + nla_padded;
+        buf[off..off + 2].copy_from_slice(&((NLA_HDRLEN + p.len()) as u16).to_ne_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&NFNLA_HOOK_DEV.to_ne_bytes());
+        buf[off + 4..off + 4 + p.len()].copy_from_slice(&p);
+    }
     buf
 }
 
@@ -375,10 +390,10 @@ fn parse_hook_msg(msg: &[u8], _family: u8) -> Option<HookEntry> {
 }
 
 pub(crate) fn hooknum_name(family_name: &str, hooknum: u32) -> String {
-    let names = if family_name == "arp" {
-        NF_ARP_HOOK_NAMES
-    } else {
-        NF_INET_HOOK_NAMES
+    let names = match family_name {
+        "arp" => NF_ARP_HOOK_NAMES,
+        "netdev" => NF_NETDEV_HOOK_NAMES,
+        _ => NF_INET_HOOK_NAMES,
     };
     names
         .get(hooknum as usize)
@@ -596,6 +611,8 @@ struct FoundHook {
     family_name: &'static str,
     hooknum: u32,
     hook_name: String,
+    /// The device of a netdev hook.
+    dev: Option<String>,
 }
 
 impl FoundHook {
@@ -605,12 +622,15 @@ impl FoundHook {
             family_name,
             hooknum,
             hook_name,
+            dev,
         } = self;
-        let attach_point = if is_host {
-            format!("{family_name}/{hook_name}")
-        } else {
-            format!("netns:{} {family_name}/{hook_name}", ns.ino)
-        };
+        let mut attach_point = format!("{family_name}/{hook_name}");
+        if let Some(d) = &dev {
+            attach_point = format!("{attach_point} dev {d}");
+        }
+        if !is_host {
+            attach_point = format!("netns:{} {attach_point}", ns.ino);
+        }
         Observed {
             class: HookClass::Netfilter,
             kernel_ref: hook_key(&entry, family_name, (!is_host).then_some(ns.ino)),
@@ -622,6 +642,7 @@ impl FoundHook {
                 "family":          family_name,
                 "hooknum":         hooknum,
                 "hook_name":       hook_name,
+                "dev":             dev,
                 "priority":        entry.priority,
                 "function_name":   entry.function_name,
                 "module_name":     entry.module_name,
@@ -654,7 +675,7 @@ fn dump_current_netns() -> Result<NsDump, DumpError> {
     for &(family, family_name, hook_count) in FAMILIES {
         for hooknum in 0..hook_count {
             let query = format!("{family_name}/{}", hooknum_name(family_name, hooknum));
-            let msg = build_hook_get(family, hooknum, seq);
+            let msg = build_hook_get(family, hooknum, None, seq);
             let result = nl_send(fd, &msg).and_then(|()| nl_recv_dump(fd, seq));
             seq += 1;
             let msgs = match result {
@@ -686,6 +707,50 @@ fn dump_current_netns() -> Result<NsDump, DumpError> {
                     family_name,
                     hooknum,
                     hook_name,
+                    dev: None,
+                });
+            }
+        }
+    }
+    for dev in interface_names() {
+        for (hooknum, hook_name) in NF_NETDEV_HOOK_NAMES.iter().enumerate() {
+            let query = format!("netdev/{hook_name} dev {dev}");
+            let msg = build_hook_get(NFPROTO_NETDEV, hooknum as u32, Some(&dev), seq);
+            let result = nl_send(fd, &msg).and_then(|()| nl_recv_dump(fd, seq));
+            seq += 1;
+            let msgs = match result {
+                Ok(m) => m,
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => {
+                    unsafe { libc::close(fd) };
+                    return Err(DumpError::Permission(
+                        "EPERM on query (need CAP_NET_ADMIN)".into(),
+                    ));
+                }
+                // No ingress/egress support in this kernel, or the device just went.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EOPNOTSUPP | libc::EPROTONOSUPPORT | libc::ENODEV)
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    dump.gaps.push(format!("{query}: {e}"));
+                    continue;
+                }
+            };
+            dump.answered += 1;
+            for raw_msg in &msgs {
+                let Some(entry) = parse_hook_msg(raw_msg, NFPROTO_NETDEV) else {
+                    continue;
+                };
+                dump.entries.push(FoundHook {
+                    entry,
+                    family_name: "netdev",
+                    hooknum: hooknum as u32,
+                    hook_name: hook_name.to_string(),
+                    dev: Some(dev.clone()),
                 });
             }
         }
@@ -694,14 +759,51 @@ fn dump_current_netns() -> Result<NsDump, DumpError> {
     Ok(dump)
 }
 
+/// Interface names in the calling thread's network namespace.
+fn interface_names() -> Vec<String> {
+    let mut out = Vec::new();
+    let list = unsafe { libc::if_nameindex() };
+    if list.is_null() {
+        return out;
+    }
+    let mut p = list;
+    unsafe {
+        while (*p).if_index != 0 && !(*p).if_name.is_null() {
+            out.push(
+                std::ffi::CStr::from_ptr((*p).if_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            p = p.add(1);
+        }
+        libc::if_freenameindex(list);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn netdev_query_carries_the_device() {
+        let msg = build_hook_get(NFPROTO_NETDEV, 1, Some("eth0"), 7);
+        // hooknum NLA, then NFNLA_HOOK_DEV "eth0\0" padded to 8.
+        let dev = NLMSG_HDRLEN + NFGENMSG_LEN + NLA_HDRLEN + 4;
+        assert_eq!(msg.len(), dev + NLA_HDRLEN + 8);
+        assert_eq!(u16::from_ne_bytes([msg[dev], msg[dev + 1]]), 9);
+        assert_eq!(
+            u16::from_ne_bytes([msg[dev + 2], msg[dev + 3]]),
+            NFNLA_HOOK_DEV
+        );
+        assert_eq!(&msg[dev + 4..dev + 9], b"eth0\0");
+        assert_eq!(hooknum_name("netdev", 1), "egress");
+    }
+
+    #[test]
     fn hook_get_message_length() {
         // nlmsg_len should equal NLMSG_HDRLEN + NFGENMSG_LEN + NLA_HDRLEN + 4
-        let msg = build_hook_get(2, 0, 1);
+        let msg = build_hook_get(2, 0, None, 1);
         let expected = NLMSG_HDRLEN + NFGENMSG_LEN + NLA_HDRLEN + 4;
         assert_eq!(msg.len(), expected);
         // nlmsg_len field

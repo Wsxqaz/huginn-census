@@ -92,8 +92,8 @@ host really is. See also `man ./dist/huginn.8`.
 | ftrace callbacks | `kmem_ftrace_ops` | `ftrace_ops_list` and each ops' filter hash, read from kernel memory | – |
 | livepatches | `sys_livepatch` | `/sys/kernel/livepatch` | – |
 | livepatches and the functions they replace | `kmem_livepatch` | `klp_patches`, read from kernel memory | – |
-| netfilter hooks | `nfnetlink_hooks` | `NFNL_SUBSYS_HOOK` dump, per family/hook, in every network namespace | – |
-| netfilter hooks | `kmem_nf_hooks` | each namespace's `nf_hook_entries` tables, read from kernel memory | – |
+| netfilter hooks | `nfnetlink_hooks` | `NFNL_SUBSYS_HOOK` dump, per family/hook and per device for netdev ingress/egress, in every network namespace | – |
+| netfilter hooks | `kmem_nf_hooks` | each namespace's `nf_hook_entries` tables and each device's ingress/egress tables, read from kernel memory | – |
 | tracepoint probes and static calls | `kmem_tracepoints` | every `struct tracepoint` (core kernel and each module), read from kernel memory | – |
 | LSM hooks | `kmem_lsm` | `static_calls_table` (6.12+) or `security_hook_heads`, read from kernel memory | – |
 | notifier chain callbacks | `kmem_notifiers` | well-known chain heads (keyboard, module, netdev, panic, ...) and each namespace's `netdev_chain`, read from kernel memory | – |
@@ -142,8 +142,10 @@ They need `CONFIG_PROC_KCORE`, `CONFIG_DEBUG_INFO_BTF` and
   `net_namespace_list`, including ones no process or mount reaches, and on
   kernels without `nfnetlink_hook` (such as Debian's). nft chains are named
   through nf_tables' module BTF and BPF programs by id, so each entry merges
-  with its `nfnetlink_hooks` sighting. A different number of entries in the two
-  views for one namespace and hook is `Inconsistent`. So is an entry whose
+  with its `nfnetlink_hooks` sighting. Netdev ingress and egress hooks are
+  read from every device in every namespace and carry the device name. A
+  different number of entries in the two views for one namespace, hook and
+  device is `Inconsistent`. So is an entry whose
   function differs from the `nf_hook_ops` it was registered with (patched in
   place, which nfnetlink can't see), and a hook function kallsyms can't name
   gets `UnbackedCode`.
@@ -268,8 +270,6 @@ PLAN.md             design notes and milestones
   by a running tool (bpftrace's, for example) show as `Orphan`/`Unexplained`.
 - **ftrace trampolines are not attributed.** A trampoline in `enabled_functions`
   is not yet joined back to the BPF program or link that installed it.
-- **Netdev netfilter hooks are not read.** Ingress and egress hooks hang off
-  each `net_device`; neither netfilter collector reads them yet.
 - **Notifier chains are a fixed list.** Only the chains named above are read;
   a chain huginn doesn't know about isn't.
 - **No load-time event view.** Source group D (BPF LSM ledger,

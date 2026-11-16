@@ -7,6 +7,8 @@ nft add chain inet hgn input '{ type filter hook input priority 0; }'
 ip netns add hgnc
 ip netns exec hgnc nft add table inet hgn
 ip netns exec hgnc nft add chain inet hgn input '{ type filter hook input priority 5; }'
+ip netns exec hgnc nft add table netdev hgn
+ip netns exec hgnc nft add chain netdev hgn ing '{ type filter hook ingress device lo priority 0; }'
 
 setsid unshare -n sh -c 'echo $$ > /run/hgn_anon.pid; exec sleep infinity' </dev/null >/dev/null 2>&1 &
 for _ in $(seq 50); do [ -s /run/hgn_anon.pid ] && break; sleep 0.1; done

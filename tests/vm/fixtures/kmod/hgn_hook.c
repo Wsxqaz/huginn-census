@@ -2,7 +2,7 @@
 /*
  * Test fixture: hooks do_unlinkat through ftrace the way ftrace-based rootkits
  * hook syscalls, with nf=1 also adds a netfilter hook on ipv4 local_in in the
- * initial namespace, with kp=1 a kprobe and a kretprobe on vfs_rmdir (one
+ * initial namespace, with nfdev=1 a netdev ingress hook on lo, with kp=1 a kprobe and a kretprobe on vfs_rmdir (one
  * address, so the kernel aggregates them), with tp=1 a probe on the
  * sched_process_fork tracepoint, with tpcall=1 points the static call of the
  * unused sched_kthread_stop_ret tracepoint at its own function without
@@ -32,6 +32,10 @@ MODULE_PARM_DESC(hide, "unlink this module from the module list after loading");
 static bool nf;
 module_param(nf, bool, 0444);
 MODULE_PARM_DESC(nf, "also register a netfilter hook on ipv4 local_in");
+
+static bool nfdev;
+module_param(nfdev, bool, 0444);
+MODULE_PARM_DESC(nfdev, "also register a netdev ingress hook on lo");
 
 static bool kp;
 module_param(kp, bool, 0444);
@@ -76,6 +80,42 @@ static struct nf_hook_ops hgn_nf_ops = {
 	.hooknum = NF_INET_LOCAL_IN,
 	.priority = 77,
 };
+
+static unsigned int hgn_nf_ingress(void *priv, struct sk_buff *skb,
+				   const struct nf_hook_state *state)
+{
+	return NF_ACCEPT;
+}
+
+static struct nf_hook_ops hgn_nfdev_ops = {
+	.hook = hgn_nf_ingress,
+	.pf = NFPROTO_NETDEV,
+	.hooknum = NF_NETDEV_INGRESS,
+	.priority = 78,
+};
+
+static int hgn_register_nfdev(void)
+{
+	int err;
+
+	if (!nfdev)
+		return 0;
+	hgn_nfdev_ops.dev = dev_get_by_name(&init_net, "lo");
+	if (!hgn_nfdev_ops.dev)
+		return -ENODEV;
+	err = nf_register_net_hook(&init_net, &hgn_nfdev_ops);
+	if (err)
+		dev_put(hgn_nfdev_ops.dev);
+	return err;
+}
+
+static void hgn_unregister_nfdev(void)
+{
+	if (!nfdev)
+		return;
+	nf_unregister_net_hook(&init_net, &hgn_nfdev_ops);
+	dev_put(hgn_nfdev_ops.dev);
+}
 
 static int hgn_kp_pre(struct kprobe *p, struct pt_regs *regs)
 {
@@ -299,6 +339,13 @@ static int __init hgn_init(void)
 		if (err)
 			hgn_unregister_nb();
 	}
+	if (!err) {
+		err = hgn_register_nfdev();
+		if (err) {
+			hgn_lsm_release();
+			hgn_unregister_nb();
+		}
+	}
 	if (err) {
 		if (tp || tpcall)
 			hgn_unregister_tp();
@@ -318,6 +365,7 @@ static int __init hgn_init(void)
 
 static void __exit hgn_exit(void)
 {
+	hgn_unregister_nfdev();
 	hgn_lsm_release();
 	hgn_unregister_nb();
 	if (tp || tpcall)

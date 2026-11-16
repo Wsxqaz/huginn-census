@@ -27,6 +27,24 @@
       "desc": "SELinux forward hook reports its real priority (NF_IP_PRI_SELINUX_FIRST)",
       "match": {"class": "netfilter", "ref_kind": "function", "ref_value": "selinux_ip_forward"},
       "expect": {"observations_include": [{"family": "ipv4", "hook_name": "forward", "priority": -225}]}
+    },
+    {
+      "desc": "netdev ingress chain on lo, seen by both views",
+      "match": {"class": "netfilter", "ref_kind": "nft_chain", "ref_value": {"netns": null, "family": "netdev", "table": "hgn", "chain": "ing"}},
+      "expect": {
+        "sources_include": ["nfnetlink_hooks", "kmem_nf_hooks"],
+        "observations_include": [{"family": "netdev", "hook_name": "ingress", "dev": "lo"}],
+        "verdict_in": ["unexplained"]
+      }
+    },
+    {
+      "desc": "netdev egress chain on lo, seen by both views",
+      "match": {"class": "netfilter", "ref_kind": "nft_chain", "ref_value": {"netns": null, "family": "netdev", "table": "hgn", "chain": "egr"}},
+      "expect": {
+        "sources_include": ["nfnetlink_hooks", "kmem_nf_hooks"],
+        "observations_include": [{"family": "netdev", "hook_name": "egress", "dev": "lo"}],
+        "verdict_in": ["unexplained"]
+      }
     }
   ]
 }

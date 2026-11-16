@@ -66,6 +66,16 @@
       "desc": "module load notifier owned by the module",
       "match": {"class": "notifier", "ref_kind": "other", "ref_value": "notifier:module_notify_list hgn_hook"},
       "expect": {"verdict_in": ["unexplained"], "flags_exclude": ["unbacked_code"]}
+    },
+    {
+      "desc": "netdev ingress hook on lo, read from the device's table",
+      "match": {"class": "netfilter", "ref_kind": "function", "ref_value": "hgn_nf_ingress [hgn_hook]"},
+      "expect": {
+        "sources_include": ["kmem_nf_hooks"],
+        "observations_include": [{"family": "netdev", "hook_name": "ingress", "dev": "lo", "priority": 78, "entry_matches_ops": true}],
+        "verdict_in": ["unexplained"],
+        "flags_exclude": ["unbacked_code"]
+      }
     }
   ]
 }

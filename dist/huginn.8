@@ -133,8 +133,8 @@ are compared across \fB/proc/modules\fR, sysfs, and the \fBmodules\fR list
 and \fBmod_tree\fR read from kernel memory.  Patched functions in
 \fBenabled_functions\fR are compared with the registered \fBftrace_ops\fR
 filters read from kernel memory.  Netfilter hooks from \fBnfnetlink_hook\fR
-are compared, per network namespace and hook, with each namespace's
-\fBnf_hook_entries\fR tables read from kernel memory; an entry whose function
+are compared, per network namespace, hook and (for netdev ingress and egress)
+device, with the \fBnf_hook_entries\fR tables read from kernel memory; an entry whose function
 differs from its \fBnf_hook_ops\fR is also flagged.  Trace kprobes in
 \fBdynamic_events\fR are compared with \fBkprobes/list\fR, and
 \fBkprobes/list\fR with \fBkprobe_table\fR read from kernel memory.

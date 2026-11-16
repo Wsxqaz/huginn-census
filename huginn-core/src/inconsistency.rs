@@ -455,8 +455,12 @@ fn check_kprobe_memory(hook: &mut Hook, meta: &ScanMeta) {
 
 fn check_nf_views(hook: &mut Hook, meta: &ScanMeta) {
     let slot = |o: &crate::model::Observation| {
+        let dev = match o.raw["dev"].as_str() {
+            Some(d) => format!(" dev {d}"),
+            None => String::new(),
+        };
         format!(
-            "{}/{} in netns {}",
+            "{}/{}{dev} in netns {}",
             o.raw["family"].as_str().unwrap_or("?"),
             o.raw["hook_name"].as_str().unwrap_or("?"),
             o.raw["netns"].as_u64().unwrap_or(0)
@@ -803,6 +807,28 @@ mod tests {
         m.ran_sources.remove(NFNETLINK);
         check_hook(&mut h, &m);
         assert_ne!(h.verdict, Verdict::Inconsistent);
+    }
+
+    #[test]
+    fn netdev_hooks_are_counted_per_device() {
+        let dev = |source: &str, d: &str| {
+            let (s, mut raw) = nf(source, 1, Some(true));
+            raw["family"] = json!("netdev");
+            raw["hook_name"] = json!("ingress");
+            raw["dev"] = json!(d);
+            (s, raw)
+        };
+        let mut h = nf_hook(&[
+            dev(NF_MEMORY, "eth0"),
+            dev(NFNETLINK, "eth0"),
+            dev(NF_MEMORY, "lo"),
+        ]);
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.props["inconsistency"],
+            "netdev/ingress dev lo in netns 1: 1 in kernel memory, 0 via nfnetlink_hook"
+        );
     }
 
     #[test]

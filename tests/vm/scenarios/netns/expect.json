@@ -31,6 +31,15 @@
       "desc": "a native hook registered per namespace merges into one hook across namespaces",
       "match": {"class": "netfilter", "ref_kind": "function", "ref_value": "selinux_ip_forward"},
       "expect": {"observations_include": [{"host_netns": true}, {"host_netns": false}]}
+    },
+    {
+      "desc": "netdev ingress chain on the namespace's own lo, keyed by that namespace",
+      "match": {"class": "netfilter", "ref_kind": "nft_chain", "raw": {"chain_table": "hgn", "family": "netdev"}},
+      "expect": {
+        "sources_include": ["nfnetlink_hooks", "kmem_nf_hooks"],
+        "observations_include": [{"hook_name": "ingress", "dev": "lo", "host_netns": false}],
+        "observations_exclude": [{"host_netns": true}]
+      }
     }
   ]
 }
