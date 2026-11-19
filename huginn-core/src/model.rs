@@ -20,6 +20,9 @@ pub enum HookClass {
     BpfLsm,
     Audit,
     Fanotify,
+    /// A core-kernel function whose entry transfers control into module or
+    /// unbacked memory without any hook API recording it.
+    InlineHook,
 }
 
 /// The kernel structure a source reads. Sources in the same group share one point of

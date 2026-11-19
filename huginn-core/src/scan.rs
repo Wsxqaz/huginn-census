@@ -86,6 +86,7 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         groups_with_obs,
         ran_sources,
         ftrace_patches_all: inconsistency::ftrace_patches_all(hooks.values()),
+        ftrace_sites: inconsistency::ftrace_sites(hooks.values()),
     };
     for hook in hooks.values_mut() {
         attribution::attribute_hook(hook);

@@ -112,6 +112,22 @@ DEMOS = {
         ],
         "focus": "Livepatch",
     },
+    "inline-hook": {
+        "distro": "fedora44",
+        "caption": "An inline jmp written directly into security_socket_connect — no hook API used",
+        "before": [
+            ("IPv4 connect works fine — no hook yet",
+             "python3 -c \"import socket,errno,os; s=socket.socket(); e=s.connect_ex(('127.0.0.1',65432)); print(errno.errorcode.get(e,str(e)),'-',os.strerror(e))\""),
+        ],
+        "blind": [
+            ("same connect now returns EPERM — hook is live",
+             "python3 -c \"import socket,errno,os; s=socket.socket(); e=s.connect_ex(('127.0.0.1',65432)); print(errno.errorcode.get(e,str(e)),'-',os.strerror(e))\""),
+            ("dmesg shows the entry bytes were patched", "dmesg | grep hgn_inline | tail -1"),
+            ("but ftrace has no entry for it", "grep security_socket_connect /sys/kernel/tracing/enabled_functions || echo '(no ftrace entry)'"),
+            ("and kprobes/list has nothing on it", "grep security_socket_connect /sys/kernel/debug/kprobes/list || echo '(no kprobe)'"),
+        ],
+        "focus": "security_socket_connect",
+    },
 }
 
 # Commands worth showing as the "planting" step; the rest of setup.sh is build
@@ -225,11 +241,16 @@ def record(scenario: str, spec: dict, stage: Path) -> Path:
         guest.put(run.HERE / "scenarios" / scenario, "/tmp/stage/scenario")
         guest.ssh("sudo rm -rf /opt/huginn-test && sudo mv /tmp/stage /opt/huginn-test && "
                   "sudo chown -R root:root /opt/huginn-test")
+        kernel = guest.ssh("uname -r").stdout.strip()
+
+        # "before" checks run before setup.sh to establish baseline state.
+        before = [(cap, cmd, guest.ssh(f"cd /opt/huginn-test && sudo {cmd}", check=False).stdout.rstrip())
+                  for cap, cmd in spec.get("before", [])]
+
         setup = guest.ssh("cd /opt/huginn-test && sudo bash -eu scenario/setup.sh >/dev/null 2>&1",
                           check=False)
         if setup.returncode != 0:
             raise RuntimeError(f"setup.sh exited {setup.returncode}: {setup.stderr.strip()}")
-        kernel = guest.ssh("uname -r").stdout.strip()
 
         # Every blind probe runs as root: tracefs, debugfs and nft are root-only,
         # so a non-root read would look "blind" for the wrong reason.
@@ -256,7 +277,19 @@ def record(scenario: str, spec: dict, stage: Path) -> Path:
     cast.line()
     cast.pause(0.7)
 
-    cast.line(f"{DIM}# plant the hooks{RESET}")
+    if before:
+        cast.line(f"{DIM}# before the hook{RESET}")
+        for cap, cmd, out in before:
+            cast.prompt()
+            cast.typed(f"sudo {cmd}")
+            if out:
+                cast.output(out)
+            cast.line(f"{DIM}  ↑ {cap}{RESET}")
+            cast.pause(0.5)
+        cast.pause(0.4)
+        cast.line()
+
+    cast.line(f"{DIM}# plant the hook{RESET}" if before else f"{DIM}# plant the hooks{RESET}")
     for cmd in plant_commands(scenario):
         cast.prompt()
         cast.typed(cmd if cmd.startswith(("echo", "nft")) else f"sudo {cmd}")

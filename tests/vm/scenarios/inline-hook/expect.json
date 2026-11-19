@@ -1,0 +1,13 @@
+{
+  "forbid_verdicts": [],
+  "hooks": [
+    {
+      "desc": "inline jmp at security_socket_connect entry is inconsistent: no ftrace listing covers it",
+      "match": {"class": "inline_hook", "ref_kind": "function", "ref_value": "security_socket_connect"},
+      "expect": {
+        "sources_include": ["kmem_text_entries"],
+        "verdict_in": ["inconsistent"]
+      }
+    }
+  ]
+}

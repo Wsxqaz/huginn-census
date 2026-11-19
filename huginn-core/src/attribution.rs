@@ -264,6 +264,7 @@ fn attribute_code_modules(hook: &mut Hook) -> bool {
         .flat_map(|f| from("kmem_kprobes", f))
         .collect(),
         (HookClass::Tracepoint, _) => from("kmem_tracepoints", "/probe_ref/module"),
+        (HookClass::InlineHook, _) => from("kmem_text_entries", "/target_ref/module"),
         (HookClass::Notifier, _) => hook
             .observations
             .iter()

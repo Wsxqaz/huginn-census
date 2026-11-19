@@ -92,6 +92,14 @@
 //! chains, one hook per chain and owning module): a callback kallsyms can't
 //! name → `Inconsistent` and `Flag::UnbackedCode`.
 //!
+//! For `InlineHook` hooks, `kmem_text_entries` (core-kernel function entries
+//! whose first instructions jump or call into module or unbacked memory):
+//! - core code never links to a module, so such an entry was rewritten at run
+//!   time. The one hook API that may leave it is an ftrace direct call, which
+//!   `enabled_functions` lists. An entry `enabled_functions` doesn't list →
+//!   `Inconsistent`. Not compared when `enabled_functions` didn't run.
+//! - a target kallsyms can't name → `Inconsistent` and `Flag::UnbackedCode`.
+//!
 //! # NotFiring / heartbeat
 //! A BPF prog with `run_cnt == 0` and `run_time_ns == 0` has never been
 //! triggered since it was loaded.  This may indicate a misconfigured hook or
@@ -122,6 +130,8 @@ pub struct ScanMeta {
     pub ran_sources: HashSet<String>,
     /// Some enabled ftrace_ops has an empty filter, so every function is patched.
     pub ftrace_patches_all: bool,
+    /// Functions `enabled_functions` lists as patched by ftrace.
+    pub ftrace_sites: HashSet<String>,
 }
 
 const DYNAMIC_EVENTS: &str = "tracefs_dynamic_events";
@@ -143,6 +153,19 @@ const LIVEPATCH_VIEWS: &[&str] = &["sys_livepatch", "kmem_livepatch"];
 const TRACEPOINTS: &str = "kmem_tracepoints";
 const LSM: &str = "kmem_lsm";
 const NOTIFIERS: &str = "kmem_notifiers";
+const TEXT_ENTRIES: &str = "kmem_text_entries";
+
+/// Functions ftrace says it patched, keyed as `enabled_functions` names them.
+pub fn ftrace_sites<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> HashSet<String> {
+    hooks
+        .into_iter()
+        .filter(|h| h.observations.iter().any(|o| o.source == ENABLED_FUNCTIONS))
+        .filter_map(|h| match &h.kernel_ref {
+            crate::model::KernelRef::Function(f) => Some(f.clone()),
+            _ => None,
+        })
+        .collect()
+}
 
 /// True if an enabled ftrace_ops patches every function. Computed over all hooks
 /// before the per-hook checks.
@@ -236,9 +259,48 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
             &[("/callbacks/*/func", "/callbacks/*/func_ref")],
             "notifier callback",
         ),
+        HookClass::InlineHook => {
+            check_inline_hook(hook, meta);
+            check_code(
+                hook,
+                TEXT_ENTRIES,
+                &[("target", "target_ref")],
+                "entry target",
+            );
+        }
         _ => {}
     }
     check_not_firing(hook);
+}
+
+/// A core function's entry leads into module memory. Only an ftrace direct
+/// call puts that there through an API, and ftrace lists it.
+fn check_inline_hook(hook: &mut Hook, meta: &ScanMeta) {
+    if !meta.ran_sources.contains(ENABLED_FUNCTIONS) {
+        return;
+    }
+    let crate::model::KernelRef::Function(f) = &hook.kernel_ref else {
+        return;
+    };
+    if meta.ftrace_sites.contains(f) {
+        return;
+    }
+    let why: Vec<String> = hook
+        .observations
+        .iter()
+        .filter(|o| o.source == TEXT_ENTRIES)
+        .map(|o| {
+            format!(
+                "{f}+{:#x} is a {} to {}, but ftrace doesn't list {f} as patched and no hook API reaches it",
+                o.raw["offset"].as_u64().unwrap_or(0),
+                o.raw["instruction"].as_str().unwrap_or("?"),
+                o.raw["target"].as_str().unwrap_or("?"),
+            )
+        })
+        .collect();
+    for w in why {
+        mark_inconsistent(hook, w);
+    }
 }
 
 fn mark_inconsistent(hook: &mut Hook, why: String) {
@@ -606,6 +668,7 @@ mod tests {
             .map(|s| s.to_string())
             .collect(),
             ftrace_patches_all: false,
+            ftrace_sites: HashSet::new(),
         }
     }
 
@@ -853,6 +916,78 @@ mod tests {
             why.contains("packet path calls 0xffffffffc0de0000"),
             "{why}"
         );
+        assert!(
+            h.flags
+                .contains(&Flag::UnbackedCode("0xffffffffc0de0000".into()))
+        );
+    }
+
+    fn entry(
+        target: &str,
+        module: Option<&str>,
+        backing: &str,
+    ) -> (&'static str, serde_json::Value) {
+        (
+            TEXT_ENTRIES,
+            json!({
+                "function": "do_unlinkat", "offset": 0, "instruction": "jmp",
+                "target": target,
+                "target_ref": {"addr": "0xffffffffc0de0000", "symbol": null,
+                               "module": module, "backing": backing},
+            }),
+        )
+    }
+
+    #[test]
+    fn entry_into_a_module_ftrace_does_not_list_is_inconsistent() {
+        let mut h = hook_of(
+            HookClass::InlineHook,
+            &[entry("hook_fn [evil]", Some("evil"), "kallsyms")],
+        );
+        check_hook(&mut h, &all_meta());
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        let why = h.props["inconsistency"].as_str().unwrap();
+        assert!(
+            why.contains("do_unlinkat+0x0 is a jmp to hook_fn [evil]"),
+            "{why}"
+        );
+        assert!(h.flags.is_empty());
+    }
+
+    #[test]
+    fn entry_ftrace_lists_is_a_direct_call() {
+        let mut h = hook_of(
+            HookClass::InlineHook,
+            &[entry("my_tramp [direct]", Some("direct"), "kallsyms")],
+        );
+        let mut m = all_meta();
+        m.ftrace_sites.insert("do_unlinkat".into());
+        check_hook(&mut h, &m);
+        assert_ne!(h.verdict, Verdict::Inconsistent);
+    }
+
+    #[test]
+    fn entry_check_needs_enabled_functions() {
+        let mut h = hook_of(
+            HookClass::InlineHook,
+            &[entry("hook_fn [evil]", Some("evil"), "kallsyms")],
+        );
+        let mut m = all_meta();
+        m.ran_sources.remove(ENABLED_FUNCTIONS);
+        check_hook(&mut h, &m);
+        assert_ne!(h.verdict, Verdict::Inconsistent);
+    }
+
+    #[test]
+    fn entry_into_unbacked_memory_is_flagged_even_without_ftrace_view() {
+        let mut h = hook_of(
+            HookClass::InlineHook,
+            &[entry("0xffffffffc0de0000", None, "none")],
+        );
+        let mut m = all_meta();
+        m.ran_sources.remove(ENABLED_FUNCTIONS);
+        check_hook(&mut h, &m);
+        assert_eq!(h.verdict, Verdict::Inconsistent);
         assert!(
             h.flags
                 .contains(&Flag::UnbackedCode("0xffffffffc0de0000".into()))

@@ -36,5 +36,6 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(kmem::tracepoints::KmemTracepoints),
         Box::new(kmem::lsm::KmemLsm),
         Box::new(kmem::notifiers::KmemNotifiers),
+        Box::new(kmem::text_entry::KmemTextEntries),
     ]
 }

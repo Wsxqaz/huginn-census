@@ -98,6 +98,7 @@ host really is. See also `man ./dist/huginn.8`.
 | LSM hooks | `kmem_lsm` | `static_calls_table` (6.12+) or `security_hook_heads`, read from kernel memory | – |
 | notifier chain callbacks | `kmem_notifiers` | well-known chain heads (keyboard, module, netdev, panic, ...) and each namespace's `netdev_chain`, read from kernel memory | – |
 | fanotify listeners | `proc_fanotify` | fanotify fds in `/proc/*/fdinfo` | – |
+| inline hooks | `kmem_text_entries` | the first instructions of every core-kernel function, read from kernel memory | – |
 
 **Source groups.** Collectors that read the same kernel structure share a
 single point of failure, so they count as one view. A BPF program seen in
@@ -186,6 +187,18 @@ They need `CONFIG_PROC_KCORE`, `CONFIG_DEBUG_INFO_BTF` and
   callbacks on one chain are one hook, keyed `notifier:<chain> <module>`; core
   kernel callbacks are grouped as `vmlinux`. The module owns the hook, and a
   callback kallsyms can't name gets `UnbackedCode`.
+- **Inline hooks** bypass every hook API: the function's own first bytes are
+  overwritten with a jump, so no list records them. huginn reads the entry of
+  every core-kernel function (after `endbr64` and the `__fentry__` slot) and
+  decodes any jump or call there. Core code never links to a module, so an
+  entry that leads into module memory, or memory nothing backs, was written at
+  run time. Targets in core text and in generated code (ftrace and BPF
+  trampolines, optimized kprobes) are the kernel's own patching and are left to
+  the collectors above. The one API that puts module code at an entry is an
+  ftrace direct call, which `enabled_functions` lists; an entry it doesn't list
+  is `Inconsistent`, keyed by the function. A target kallsyms can't name gets
+  `UnbackedCode`. Static call trampolines, CFI and padding preambles are
+  skipped, since rewriting them is their purpose.
 
 Code in a module that unlinked itself is still named, from the module's own
 symbol table, the same one the kernel's `%ps` uses.
@@ -195,7 +208,8 @@ collector has no independent view from another group. Modules, ftrace,
 kprobes, netfilter and livepatches are cross-checked collector by collector
 instead, as described above. Tracepoints and LSM hooks have one view each,
 checked against the rules the kernel itself keeps for them. Notifier chains
-have one view, checked only for code kallsyms can't name.
+have one view, checked only for code kallsyms can't name. Inline hooks are
+checked against ftrace's own record of the entries it patched.
 
 **Read-only.** huginn does not load BPF programs, add probes, write to kernel
 interfaces, or load modules. Kernel memory is only read, through
@@ -221,8 +235,8 @@ Flags add detail:
   otherwise.
 - `OutOfTree` / `UnsignedModule`: from the kernel module taint letters.
 - `UnbackedCode`: an ftrace callback, netfilter hook, kprobe handler,
-  tracepoint probe or static call, LSM hook, notifier callback, or livepatch
-  function points at code kallsyms doesn't name.
+  tracepoint probe or static call, LSM hook, notifier callback, livepatch
+  function, or inline-hook target points at code kallsyms doesn't name.
 
 ## Building
 
@@ -292,6 +306,10 @@ PLAN.md             design notes and milestones
   by a running tool (bpftrace's, for example) show as `Orphan`/`Unexplained`.
 - **ftrace trampolines are not attributed.** A trampoline in `enabled_functions`
   is not yet joined back to the BPF program or link that installed it.
+- **Inline hooks: entries of core text only.** A patch deeper in a function,
+  in a module's own text, or one that jumps to core-text gadgets is not seen,
+  nor is a breakpoint (`int3`) at an entry. This is not a full text-integrity
+  check against `vmlinux`; that belongs to tools like LKRG. x86-64 only.
 - **Notifier chains are a fixed list.** Only the chains named above are read;
   a chain huginn doesn't know about isn't.
 - **No load-time event view.** Source group D (BPF LSM ledger,

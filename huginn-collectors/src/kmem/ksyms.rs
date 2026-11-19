@@ -114,6 +114,11 @@ impl Ksyms {
         i.checked_sub(1).map(|i| &syms[i])
     }
 
+    /// Core-kernel text symbols, sorted by address.
+    pub fn core_text(&self) -> &[Sym] {
+        self.by_module.get(&None).map(Vec::as_slice).unwrap_or(&[])
+    }
+
     /// Text symbols of one module, as (lowest, highest) address, for sanity bounds.
     pub fn module_span(&self, module: &str) -> Option<(u64, u64)> {
         let mut it = self
