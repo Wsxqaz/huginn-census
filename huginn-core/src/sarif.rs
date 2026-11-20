@@ -22,6 +22,17 @@ const SARIF_SCHEMA: &str =
 /// Render a `Report` as a SARIF 2.1.0 JSON object.
 pub fn report_to_sarif(report: &Report) -> Value {
     let results: Vec<Value> = report.hooks.iter().map(hook_to_result).collect();
+    let notifications: Vec<Value> = report
+        .host
+        .hooks_switched_off()
+        .into_iter()
+        .map(|switch| {
+            json!({
+                "level": "warning",
+                "message": { "text": format!("{switch}: registered hooks are not patched in and do not run") },
+            })
+        })
+        .collect();
     json!({
         "$schema": SARIF_SCHEMA,
         "version": "2.1.0",
@@ -37,6 +48,7 @@ pub fn report_to_sarif(report: &Report) -> Value {
             "invocations": [{
                 "executionSuccessful": true,
                 "startTimeUtc": unix_to_rfc3339(report.scanned_at),
+                "toolExecutionNotifications": notifications,
             }],
             "results": results
         }]
@@ -100,6 +112,7 @@ fn flag_name(f: &Flag) -> String {
         Flag::RiskyHelper(s) => format!("RiskyHelper({s})"),
         Flag::HidingTarget(s) => format!("HidingTarget({s})"),
         Flag::UnbackedCode(s) => format!("UnbackedCode({s})"),
+        Flag::Unpatched(s) => format!("Unpatched({s})"),
     }
 }
 
@@ -190,6 +203,24 @@ mod tests {
         r.hooks[0].verdict = Verdict::Known;
         let sarif = report_to_sarif(&r);
         assert_eq!(sarif["runs"][0]["results"][0]["level"], "none");
+    }
+
+    #[test]
+    fn switched_off_hooks_are_a_warning() {
+        let mut r = minimal_report();
+        assert_eq!(
+            report_to_sarif(&r)["runs"][0]["invocations"][0]["toolExecutionNotifications"],
+            json!([])
+        );
+        r.host.kprobes_enabled = Some(false);
+        let notes = &report_to_sarif(&r)["runs"][0]["invocations"][0]["toolExecutionNotifications"];
+        assert_eq!(notes[0]["level"], "warning");
+        assert!(
+            notes[0]["message"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("kprobes/enabled=0")
+        );
     }
 
     #[test]

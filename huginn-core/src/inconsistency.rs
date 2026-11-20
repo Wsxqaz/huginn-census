@@ -113,10 +113,24 @@
 //! `kernel.bpf_stats_enabled=1`, so the flag is set only when group A saw
 //! stats on (`stats_enabled` in its raw data).
 //!
-//! # Group E trampoline join (TODO M4)
-//! `enabled_functions` tramp lines of the form `->bpf_trampoline_*` connect
-//! the ftrace hook site to the BPF prog via the trampoline ID.  Cross-
-//! referencing that back to a BpfLink from group A is left for a later pass.
+//! # Unpatched attach sites
+//! Two switches unhook registered hooks without unregistering them:
+//! `kernel.ftrace_enabled=0` unpatches every function (BPF trampolines and
+//! ftrace-based kprobes stop, their links and probes stay), and
+//! `kprobes/enabled=0` disarms every kprobe (`kprobes/list` still lists it).
+//! The scan's [`HostInfo`](crate::report::HostInfo) carries both, and a hook
+//! they leave unpatched gets `Flag::Unpatched`. Without a switch, a hook whose
+//! patch is missing from `enabled_functions` gets it too:
+//! - a BPF tracing link (fentry, fexit, fmod_ret, LSM) on a kernel function
+//!   whose trampoline `bpf_trampoline_<key>` no direct call goes to. The kernel
+//!   keys a trampoline `btf_obj_id << 32 | 0x80000000 | btf_id`, and the link
+//!   reports `target_obj_id` and `target_btf_id`. Links on BPF programs
+//!   (freplace, fentry on a program) are patched by text_poke, not ftrace,
+//!   and are not checked.
+//! - a `[FTRACE]` kprobe, neither disabled nor gone, on a function
+//!   `enabled_functions` doesn't list.
+//! - with `ftrace_enabled=0`, an enabled `ftrace_ops` whose functions
+//!   `enabled_functions` doesn't list is unpatched rather than `Inconsistent`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -138,6 +152,14 @@ pub struct ScanMeta {
     pub ftrace_patches_all: bool,
     /// Functions `enabled_functions` lists as patched by ftrace.
     pub ftrace_sites: HashSet<String>,
+    /// Keys of the BPF trampolines `enabled_functions` direct calls go to.
+    pub trampolines: HashSet<u64>,
+    /// IDs of BPF programs attached to another BPF program, not a kernel function.
+    pub progs_on_progs: HashSet<u64>,
+    /// `kernel.ftrace_enabled`, if it could be read.
+    pub ftrace_enabled: Option<bool>,
+    /// debugfs `kprobes/enabled`, if it could be read.
+    pub kprobes_enabled: Option<bool>,
 }
 
 const DYNAMIC_EVENTS: &str = "tracefs_dynamic_events";
@@ -173,6 +195,37 @@ pub fn ftrace_sites<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> HashSet<St
         .collect()
 }
 
+/// Keys of the BPF trampolines that `enabled_functions` direct calls go to,
+/// from targets named `bpf_trampoline_<key>+0x0/0x18d`.
+pub fn trampolines<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> HashSet<u64> {
+    hooks
+        .into_iter()
+        .flat_map(|h| &h.observations)
+        .filter(|o| o.source == ENABLED_FUNCTIONS)
+        .flat_map(|o| o.raw.get("direct").and_then(|d| d.as_array()))
+        .flatten()
+        .filter_map(|d| d.get("target")?.as_str()?.strip_prefix("bpf_trampoline_"))
+        .filter_map(|k| k.split('+').next()?.parse().ok())
+        .collect()
+}
+
+/// IDs of BPF programs that attach to another BPF program (freplace, or
+/// fentry on a program): the IDR walk reports no kernel BTF object for them.
+pub fn progs_on_progs<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> HashSet<u64> {
+    hooks
+        .into_iter()
+        .filter(|h| h.class == HookClass::BpfProg)
+        .flat_map(|h| &h.observations)
+        .filter(|o| o.source == PROG_IDR)
+        .filter(|o| {
+            o.raw.get("prog_type_name").and_then(|t| t.as_str()) == Some("ext")
+                || o.raw.get("attach_btf_obj_id").and_then(|v| v.as_u64()) == Some(0)
+                    && o.raw.get("prog_type_name").and_then(|t| t.as_str()) == Some("tracing")
+        })
+        .filter_map(|o| o.raw.get("id").and_then(|v| v.as_u64()))
+        .collect()
+}
+
 /// True if an enabled ftrace_ops patches every function. Computed over all hooks
 /// before the per-hook checks.
 pub fn ftrace_patches_all<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> bool {
@@ -184,6 +237,7 @@ pub fn ftrace_patches_all<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> bool
 }
 
 const PROG_IDR: &str = "bpf_prog_idr";
+const LINK_IDR: &str = "bpf_link_idr";
 const BPF_KALLSYMS: &str = "bpf_kallsyms";
 
 fn parse_addr(v: &serde_json::Value) -> Option<u64> {
@@ -251,7 +305,9 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
         check_bpf_visibility(hook, meta);
     }
     match hook.class {
+        HookClass::BpfLink => check_trampoline(hook, meta),
         HookClass::Kprobe => {
+            check_kprobe_armed(hook, meta);
             check_kprobe_table(hook, meta);
             check_kprobe_memory(hook, meta);
             check_code(
@@ -405,12 +461,6 @@ fn check_views(hook: &mut Hook, meta: &ScanMeta, views: &[&str], noun: &str) {
 }
 
 fn check_ftrace_views(hook: &mut Hook, meta: &ScanMeta) {
-    if meta.ftrace_patches_all
-        || !meta.ran_sources.contains(ENABLED_FUNCTIONS)
-        || !meta.ran_sources.contains(FTRACE_OPS)
-    {
-        return;
-    }
     let patched = hook
         .observations
         .iter()
@@ -420,6 +470,19 @@ fn check_ftrace_views(hook: &mut Hook, meta: &ScanMeta) {
     let has_enabled_ops = ops
         .clone()
         .any(|o| o.raw.get("enabled").and_then(|e| e.as_bool()) == Some(true));
+    // ftrace_enabled=0 empties enabled_functions and leaves every ops enabled.
+    if meta.ftrace_enabled == Some(false) {
+        if has_enabled_ops && !patched {
+            mark_unpatched(hook, "ftrace_enabled=0".into());
+        }
+        return;
+    }
+    if meta.ftrace_patches_all
+        || !meta.ran_sources.contains(ENABLED_FUNCTIONS)
+        || !meta.ran_sources.contains(FTRACE_OPS)
+    {
+        return;
+    }
     if patched && !has_ops {
         mark_inconsistent(
             hook,
@@ -631,6 +694,88 @@ fn check_nf_views(hook: &mut Hook, meta: &ScanMeta) {
     }
 }
 
+fn mark_unpatched(hook: &mut Hook, why: String) {
+    if !hook.flags.iter().any(|f| matches!(f, Flag::Unpatched(_))) {
+        hook.flags.push(Flag::Unpatched(why));
+    }
+}
+
+/// A BPF tracing link on a kernel function runs only while ftrace patches a
+/// direct call to its trampoline in.
+fn check_trampoline(hook: &mut Hook, meta: &ScanMeta) {
+    let listed = meta.ran_sources.contains(ENABLED_FUNCTIONS);
+    let mut missing = Vec::new();
+    for o in hook.observations.iter().filter(|o| o.source == LINK_IDR) {
+        let raw = &o.raw;
+        if raw.get("link_type_name").and_then(|t| t.as_str()) != Some("tracing") {
+            continue;
+        }
+        let prog_id = raw.get("prog_id").and_then(|v| v.as_u64());
+        if prog_id.is_some_and(|id| meta.progs_on_progs.contains(&id)) {
+            continue;
+        }
+        let (Some(obj_id), Some(btf_id)) = (
+            raw.get("target_obj_id").and_then(|v| v.as_u64()),
+            raw.get("target_btf_id").and_then(|v| v.as_u64()),
+        ) else {
+            continue;
+        };
+        if btf_id == 0 {
+            continue;
+        }
+        if meta.ftrace_enabled == Some(false) {
+            mark_unpatched(hook, "ftrace_enabled=0".into());
+            return;
+        }
+        let key = obj_id << 32 | 0x8000_0000 | btf_id;
+        if listed && !meta.trampolines.contains(&key) {
+            missing.push(format!("bpf_trampoline_{key}"));
+        }
+    }
+    if !missing.is_empty() {
+        mark_unpatched(
+            hook,
+            format!("{} not in enabled_functions", missing.join(", ")),
+        );
+    }
+}
+
+/// A kprobe runs only while kprobes are armed and, for an `[FTRACE]` probe,
+/// while ftrace patches its function.
+fn check_kprobe_armed(hook: &mut Hook, meta: &ScanMeta) {
+    if meta.kprobes_enabled == Some(false) {
+        mark_unpatched(hook, "kprobes/enabled=0".into());
+        return;
+    }
+    let listed = meta.ran_sources.contains(ENABLED_FUNCTIONS);
+    if !listed && meta.ftrace_enabled != Some(false) {
+        return;
+    }
+    let is = |raw: &serde_json::Value, field: &str| {
+        raw.get(field).and_then(|v| v.as_bool()) == Some(true)
+    };
+    let unpatched: Vec<&str> = hook
+        .observations
+        .iter()
+        .filter(|o| o.source == KPROBES_LIST)
+        .filter(|o| is(&o.raw, "ftrace") && !is(&o.raw, "disabled") && !is(&o.raw, "gone"))
+        .filter_map(|o| o.raw.get("sym").and_then(|s| s.as_str()))
+        .filter(|sym| meta.ftrace_enabled == Some(false) || !meta.ftrace_sites.contains(*sym))
+        .collect();
+    let Some(sym) = unpatched.first() else {
+        return;
+    };
+    let why = if meta.ftrace_enabled == Some(false) {
+        "ftrace_enabled=0".to_string()
+    } else {
+        format!(
+            "{} [FTRACE] kprobe(s) on {sym}, but enabled_functions doesn't list it",
+            unpatched.len()
+        )
+    };
+    mark_unpatched(hook, why);
+}
+
 fn check_kprobe_table(hook: &mut Hook, meta: &ScanMeta) {
     if !meta.ran_sources.contains(DYNAMIC_EVENTS) || !meta.ran_sources.contains(KPROBES_LIST) {
         return;
@@ -737,6 +882,10 @@ mod tests {
             .collect(),
             ftrace_patches_all: false,
             ftrace_sites: HashSet::new(),
+            trampolines: HashSet::new(),
+            progs_on_progs: HashSet::new(),
+            ftrace_enabled: None,
+            kprobes_enabled: None,
         }
     }
 
@@ -1580,5 +1729,173 @@ mod tests {
             &meta(&[SourceGroup::A, SourceGroup::B], &[SourceGroup::B]),
         );
         assert!(!h.flags.contains(&Flag::NotFiring));
+    }
+
+    fn tracing_link(obj_id: u32, btf_id: u32) -> (&'static str, serde_json::Value) {
+        (
+            LINK_IDR,
+            json!({
+                "id": 4, "link_type_name": "tracing", "prog_id": 31,
+                "attach_type_name": "lsm_mac",
+                "target_obj_id": obj_id, "target_btf_id": btf_id,
+            }),
+        )
+    }
+
+    fn unpatched(h: &crate::model::Hook) -> Option<&str> {
+        h.flags.iter().find_map(|f| match f {
+            Flag::Unpatched(why) => Some(why.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn trampolines_are_keyed_from_direct_calls() {
+        let ef = hook_of(
+            HookClass::Ftrace,
+            &[(
+                ENABLED_FUNCTIONS,
+                json!({"direct": [{"target": "bpf_trampoline_6442527655+0x0/0xed", "jmp": true}]}),
+            )],
+        );
+        assert_eq!(trampolines([&ef]), HashSet::from([6442527655]));
+    }
+
+    #[test]
+    fn tracing_link_with_its_trampoline_is_patched() {
+        // 6442527655 = 1 << 32 | 0x80000000 | 76711
+        let mut m = all_meta();
+        m.trampolines.insert(6442527655);
+        let mut h = hook_of(HookClass::BpfLink, &[tracing_link(1, 76711)]);
+        check_hook(&mut h, &m);
+        assert_eq!(unpatched(&h), None);
+    }
+
+    #[test]
+    fn tracing_link_without_its_trampoline_is_unpatched() {
+        let mut m = all_meta();
+        m.trampolines.insert(6442527655);
+        let mut h = hook_of(HookClass::BpfLink, &[tracing_link(1, 76712)]);
+        check_hook(&mut h, &m);
+        assert_eq!(
+            unpatched(&h),
+            Some("bpf_trampoline_6442527656 not in enabled_functions")
+        );
+        assert_ne!(h.verdict, Verdict::Inconsistent);
+    }
+
+    #[test]
+    fn trampoline_check_needs_enabled_functions() {
+        let mut m = all_meta();
+        m.ran_sources.remove(ENABLED_FUNCTIONS);
+        let mut h = hook_of(HookClass::BpfLink, &[tracing_link(1, 76712)]);
+        check_hook(&mut h, &m);
+        assert_eq!(unpatched(&h), None);
+    }
+
+    #[test]
+    fn links_on_bpf_programs_and_other_links_are_not_checked() {
+        let mut m = all_meta();
+        m.progs_on_progs.insert(31);
+        let mut h = hook_of(HookClass::BpfLink, &[tracing_link(1, 76712)]);
+        check_hook(&mut h, &m);
+        assert_eq!(unpatched(&h), None);
+
+        let cgroup = (LINK_IDR, json!({"link_type_name": "cgroup", "prog_id": 7}));
+        let mut h = hook_of(HookClass::BpfLink, &[cgroup]);
+        check_hook(&mut h, &all_meta());
+        assert_eq!(unpatched(&h), None);
+    }
+
+    #[test]
+    fn progs_on_progs_come_from_the_idr() {
+        let prog = |id: u64, ty: &str, obj: u64| {
+            prog_hook(
+                &format!("{id:016x}"),
+                &[(
+                    PROG_IDR,
+                    json!({"id": id, "prog_type_name": ty, "attach_btf_obj_id": obj}),
+                )],
+            )
+        };
+        let hooks = [
+            prog(1, "tracing", 1),
+            prog(2, "tracing", 0),
+            prog(3, "ext", 0),
+            prog(4, "kprobe", 0),
+        ];
+        assert_eq!(progs_on_progs(&hooks), HashSet::from([2, 3]));
+    }
+
+    #[test]
+    fn ftrace_off_unpatches_every_tracing_link() {
+        let mut m = all_meta();
+        m.ftrace_enabled = Some(false);
+        let mut h = hook_of(HookClass::BpfLink, &[tracing_link(1, 76711)]);
+        check_hook(&mut h, &m);
+        assert_eq!(unpatched(&h), Some("ftrace_enabled=0"));
+    }
+
+    fn listed_kprobe(sym: &str, ftrace: bool, disabled: bool) -> (&'static str, serde_json::Value) {
+        (
+            KPROBES_LIST,
+            json!({"type": "kprobe", "sym": sym, "module": null,
+                   "ftrace": ftrace, "disabled": disabled, "gone": false}),
+        )
+    }
+
+    #[test]
+    fn ftrace_kprobe_on_a_listed_function_is_patched() {
+        let mut m = all_meta();
+        m.ftrace_sites.insert("do_unlinkat".into());
+        let mut h = kprobe_hook(&[listed_kprobe("do_unlinkat", true, false)]);
+        check_hook(&mut h, &m);
+        assert_eq!(unpatched(&h), None);
+    }
+
+    #[test]
+    fn ftrace_kprobe_missing_from_enabled_functions_is_unpatched() {
+        let mut h = kprobe_hook(&[listed_kprobe("do_unlinkat", true, false)]);
+        check_hook(&mut h, &all_meta());
+        assert_eq!(
+            unpatched(&h),
+            Some("1 [FTRACE] kprobe(s) on do_unlinkat, but enabled_functions doesn't list it")
+        );
+    }
+
+    #[test]
+    fn breakpoint_and_disabled_kprobes_are_not_ftrace_sites() {
+        let mut h = kprobe_hook(&[
+            listed_kprobe("do_unlinkat", false, false),
+            listed_kprobe("do_unlinkat", true, true),
+        ]);
+        check_hook(&mut h, &all_meta());
+        assert_eq!(unpatched(&h), None);
+    }
+
+    #[test]
+    fn kill_switches_unpatch_kprobes() {
+        let mut m = all_meta();
+        m.kprobes_enabled = Some(false);
+        let mut h = kprobe_hook(&[listed_kprobe("do_unlinkat", false, false)]);
+        check_hook(&mut h, &m);
+        assert_eq!(unpatched(&h), Some("kprobes/enabled=0"));
+
+        let mut m = all_meta();
+        m.ftrace_enabled = Some(false);
+        m.ran_sources.remove(ENABLED_FUNCTIONS);
+        let mut h = kprobe_hook(&[listed_kprobe("do_unlinkat", true, false)]);
+        check_hook(&mut h, &m);
+        assert_eq!(unpatched(&h), Some("ftrace_enabled=0"));
+    }
+
+    #[test]
+    fn ftrace_off_makes_enabled_ops_unpatched_not_inconsistent() {
+        let mut m = all_meta();
+        m.ftrace_enabled = Some(false);
+        let mut h = hook_of(HookClass::Ftrace, &[ops(true, "kallsyms", None)]);
+        check_hook(&mut h, &m);
+        assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
+        assert_eq!(unpatched(&h), Some("ftrace_enabled=0"));
     }
 }

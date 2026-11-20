@@ -45,6 +45,27 @@ host hgn  kernel 6.19.10-300.fc44.x86_64  lockdown none
 Checks that could not run are always listed, so a missing check is never
 mistaken for a clean result.
 
+Two kernel switches unhook registered hooks without unregistering them, so
+every list still shows hooks that no longer run. `huginn scan` reads both and
+warns when either is off:
+
+```text
+warning: kernel.ftrace_enabled=0: registered hooks are not patched in and do not run
+warning: kprobes/enabled=0: registered hooks are not patched in and do not run
+```
+
+- `kernel.ftrace_enabled=0` (`/proc/sys/kernel/ftrace_enabled`) unpatches
+  every ftrace site: `enabled_functions` goes empty, and BPF trampolines
+  (fentry, fexit, LSM) and ftrace-based kprobes stop running while their links
+  and probes stay.
+- `kprobes/enabled=0` (`/sys/kernel/debug/kprobes/enabled`) disarms every
+  kprobe, though `kprobes/list` still lists it.
+
+A scan taken with either off is blinded, not clean. The JSON report carries
+both as `host.ftrace_enabled` and `host.kprobes_enabled` (`null` if
+unreadable), SARIF lists them as warning notifications on the invocation, and
+each hook they leave unpatched is flagged `Unpatched`.
+
 ## Usage
 
 ```text
@@ -119,6 +140,22 @@ while disabled, so it must also appear in `kprobes/list`. One that doesn't is
 and module kprobes never appear in `dynamic_events`. Probes on module symbols
 (`mod:sym`) are not checked, because they stay unregistered until the module
 loads.
+
+**Attach sites.** A hook can be registered and still not run, if the code
+patch that calls it is gone. `enabled_functions` lists every patched site, so
+a hook whose site it doesn't list is flagged `Unpatched`:
+
+- a BPF tracing link (fentry, fexit, fmod_ret, LSM) on a kernel function whose
+  trampoline no direct call goes to. The kernel names each trampoline
+  `bpf_trampoline_<key>`, keyed `btf_obj_id << 32 | 0x80000000 | btf_id`, and
+  the link reports both ids. Links on BPF programs (freplace, fentry on a
+  program) are patched without ftrace and are not checked.
+- a `[FTRACE]` kprobe, neither disabled nor gone, on a function
+  `enabled_functions` doesn't list.
+
+With `ftrace_enabled=0` every such link and kprobe is `Unpatched`, and an
+enabled `ftrace_ops` that `enabled_functions` doesn't list is `Unpatched`
+rather than `Inconsistent`. With `kprobes/enabled=0` every kprobe is.
 
 **Kernel memory.** The `kmem_*` collectors walk structures with no
 user-space API, or whose API is the code a rootkit hooks. They read
@@ -237,6 +274,10 @@ Flags add detail:
 - `UnbackedCode`: an ftrace callback, netfilter hook, kprobe handler,
   tracepoint probe or static call, LSM hook, notifier callback, livepatch
   function, or inline-hook target points at code kallsyms doesn't name.
+- `Unpatched`: the hook is registered but its attach site is not patched in,
+  so it doesn't run. The detail names the switch that is off
+  (`ftrace_enabled=0`, `kprobes/enabled=0`) or the site `enabled_functions`
+  doesn't list.
 
 ## Building
 
@@ -310,6 +351,10 @@ PLAN.md             design notes and milestones
   in a module's own text, or one that jumps to core-text gadgets is not seen,
   nor is a breakpoint (`int3`) at an entry. This is not a full text-integrity
   check against `vmlinux`; that belongs to tools like LKRG. x86-64 only.
+- **Trampolines must go through ftrace.** The `Unpatched` check on BPF
+  tracing links assumes trampolines are attached as ftrace direct calls
+  (`CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS`, as on x86-64). Where the kernel
+  patches them in without ftrace, every tracing link would be flagged.
 - **Notifier chains are a fixed list.** Only the chains named above are read;
   a chain huginn doesn't know about isn't.
 - **No load-time event view.** Source group D (BPF LSM ledger,

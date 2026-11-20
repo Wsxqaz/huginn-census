@@ -123,6 +123,9 @@ pub enum Flag {
     /// The hook calls code that kallsyms doesn't name: memory of a module hidden
     /// from the module list, or memory no module or symbol covers at all.
     UnbackedCode(String),
+    /// Registered, but its attach site is not patched into kernel code, so it
+    /// doesn't run: a kill switch is off, or the patch was removed underneath it.
+    Unpatched(String),
 }
 
 /// A kernel hook with every observation of it and the conclusions drawn.

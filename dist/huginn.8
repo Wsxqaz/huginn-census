@@ -109,6 +109,12 @@ An ftrace callback, netfilter hook function, kprobe handler, tracepoint probe
 or static call target, LSM hook, notifier callback, or livepatch replacement
 function points at code kallsyms doesn't name: memory of a module hidden from the module list, or memory no module
 covers at all.
+.TP
+.B Unpatched
+The hook is registered but its attach site is not patched into kernel code,
+so it does not run: \fBkernel.ftrace_enabled\fR or \fBkprobes/enabled\fR is
+0, or \fBenabled_functions\fR does not list the BPF trampoline of a tracing
+link or the function of an ftrace-based kprobe.  The detail names which.
 .SH SOURCE GROUPS
 huginn reads from five independent kernel structures.  A hook visible in some
 but not all of the groups that ran is flagged \fBInconsistent\fR.
@@ -168,6 +174,13 @@ Loaded livepatch patches.
 .TP
 .B /sys/module/*/initstate
 Loaded modules, from their sysfs kobjects.
+.TP
+.B /proc/sys/kernel/ftrace_enabled
+Switch that unpatches every ftrace site, BPF trampolines included.
+When 0, \fBscan\fR warns that registered hooks do not run.
+.TP
+.B /sys/kernel/debug/kprobes/enabled
+Switch that disarms every kprobe.  When 0, \fBscan\fR warns likewise.
 .TP
 .B /proc/kcore
 Kernel memory, read only, to walk \fBmodules\fR, \fBmod_tree\fR,

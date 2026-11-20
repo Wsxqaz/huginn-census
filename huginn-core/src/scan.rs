@@ -90,6 +90,10 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         ran_sources,
         ftrace_patches_all: inconsistency::ftrace_patches_all(hooks.values()),
         ftrace_sites: inconsistency::ftrace_sites(hooks.values()),
+        trampolines: inconsistency::trampolines(hooks.values()),
+        progs_on_progs: inconsistency::progs_on_progs(hooks.values()),
+        ftrace_enabled: host.ftrace_enabled,
+        kprobes_enabled: host.kprobes_enabled,
     };
     for hook in hooks.values_mut() {
         attribution::attribute_hook(hook);
