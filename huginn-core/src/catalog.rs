@@ -89,6 +89,15 @@ pub static CATALOG: &[CatalogEntry] = &[
         pkg_prefixes: &["katran"],
     },
     CatalogEntry {
+        name: "heimdall",
+        vendor: "erhlabs",
+        // Generic program names (bprm_check_security, socket_connect, tamper_*):
+        // matched by the agent process that holds them
+        prog_name_pats: &[],
+        exe_substrings: &["/heimdall-agent"],
+        pkg_prefixes: &["heimdall"],
+    },
+    CatalogEntry {
         name: "tc (iproute2)",
         vendor: "iproute2",
         prog_name_pats: &[],
@@ -233,6 +242,22 @@ mod tests {
         // "systemd-resolved" starts with "systemd" prefix → match
         apply_catalog(&mut h);
         assert_eq!(h.verdict, Verdict::Known);
+    }
+
+    #[test]
+    fn heimdall_matched_by_exe() {
+        let mut h = make_hook(HookClass::BpfProg, "socket_connect", "/usr/local/bin/heimdall-agent", "");
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Known);
+        assert_eq!(h.owner.as_ref().unwrap().vendor.as_deref(), Some("erhlabs"));
+    }
+
+    #[test]
+    fn heimdall_prog_name_alone_is_not_enough() {
+        // Its program names are generic; without the agent as owner, no match
+        let mut h = make_hook(HookClass::BpfProg, "socket_connect", "/sbin/unknown", "");
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
     }
 
     #[test]
