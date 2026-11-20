@@ -160,6 +160,21 @@ fn matches_entry(entry: &CatalogEntry, hook: &Hook, owner: &Owner) -> bool {
     false
 }
 
+/// Look up the entry for a caller known only by its executable and the BPF
+/// program name it used, for consumers that see a hook being made rather than
+/// a scanned [`Hook`] (e.g. an EDR auditing `bpf()` and `perf_event_open()`
+/// calls). Same rules as [`catalog_match`]: program name substrings
+/// (case-insensitive) or executable path substrings.
+pub fn lookup(exe: Option<&str>, prog_name: Option<&str>) -> Option<&'static CatalogEntry> {
+    let prog_name = prog_name.filter(|n| !n.is_empty()).map(str::to_lowercase);
+    CATALOG.iter().find(|entry| {
+        prog_name
+            .as_deref()
+            .is_some_and(|name| entry.prog_name_pats.iter().any(|pat| name.contains(*pat)))
+            || exe.is_some_and(|exe| entry.exe_substrings.iter().any(|sub| exe.contains(*sub)))
+    })
+}
+
 /// Apply catalog matching to a hook that already has an owner assigned.
 /// Upgrades `Explained` or `Unexplained` → `Known` on a match, and sets
 /// `owner.vendor`.
@@ -246,7 +261,12 @@ mod tests {
 
     #[test]
     fn heimdall_matched_by_exe() {
-        let mut h = make_hook(HookClass::BpfProg, "socket_connect", "/usr/local/bin/heimdall-agent", "");
+        let mut h = make_hook(
+            HookClass::BpfProg,
+            "socket_connect",
+            "/usr/local/bin/heimdall-agent",
+            "",
+        );
         apply_catalog(&mut h);
         assert_eq!(h.verdict, Verdict::Known);
         assert_eq!(h.owner.as_ref().unwrap().vendor.as_deref(), Some("erhlabs"));
@@ -258,6 +278,25 @@ mod tests {
         let mut h = make_hook(HookClass::BpfProg, "socket_connect", "/sbin/unknown", "");
         apply_catalog(&mut h);
         assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+
+    #[test]
+    fn lookup_by_exe_or_prog_name() {
+        assert_eq!(
+            lookup(Some("/usr/bin/bpftrace"), None).map(|e| e.name),
+            Some("bpftrace")
+        );
+        assert_eq!(
+            lookup(None, Some("Tetragon_Kprobe")).map(|e| e.name),
+            Some("Tetragon")
+        );
+        assert_eq!(
+            lookup(Some("/opt/heimdall/heimdall-agent"), Some("socket_connect")).map(|e| e.name),
+            Some("heimdall")
+        );
+        assert!(lookup(Some("/tmp/x"), Some("socket_connect")).is_none());
+        assert!(lookup(None, Some("")).is_none());
+        assert!(lookup(None, None).is_none());
     }
 
     #[test]
