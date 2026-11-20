@@ -35,11 +35,18 @@ fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+/// A 0/1 switch file; anything but `0` counts as on.
+fn read_switch(path: impl AsRef<Path>) -> Option<bool> {
+    read_trimmed(path).map(|s| s != "0")
+}
+
 pub fn host_info() -> HostInfo {
     HostInfo {
         hostname: read_trimmed("/proc/sys/kernel/hostname"),
         kernel_release: read_trimmed("/proc/sys/kernel/osrelease"),
         lockdown: read_trimmed("/sys/kernel/security/lockdown").and_then(|s| parse_lockdown(&s)),
+        ftrace_enabled: read_switch("/proc/sys/kernel/ftrace_enabled"),
+        kprobes_enabled: read_switch("/sys/kernel/debug/kprobes/enabled"),
     }
 }
 
@@ -64,5 +71,21 @@ mod tests {
             Some("none")
         );
         assert_eq!(parse_lockdown("garbage"), None);
+    }
+
+    #[test]
+    fn switches_off_are_listed() {
+        let host = HostInfo {
+            ftrace_enabled: Some(false),
+            kprobes_enabled: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(host.hooks_switched_off(), vec!["kernel.ftrace_enabled=0"]);
+        let host = HostInfo {
+            kprobes_enabled: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(host.hooks_switched_off(), vec!["kprobes/enabled=0"]);
+        assert!(HostInfo::default().hooks_switched_off().is_empty());
     }
 }

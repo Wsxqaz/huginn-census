@@ -257,6 +257,9 @@ impl Collector for BpfProgIdr {
                     "recursion_misses": info.recursion_misses,
                     "verified_insns": info.verified_insns,
                     "btf_id":    info.btf_id,
+                    // Zero for a program attached to another BPF program.
+                    "attach_btf_obj_id": info.attach_btf_obj_id,
+                    "attach_btf_id": info.attach_btf_id,
                     "load_time": info.load_time,
                     "created_by_uid": info.created_by_uid,
                     // Zeroed by the kernel unless the caller may see kernel addresses.

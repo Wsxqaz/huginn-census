@@ -111,6 +111,9 @@ fn print_summary(report: &Report) {
         host.kernel_release.as_deref().unwrap_or("?"),
         host.lockdown.as_deref().unwrap_or("unknown"),
     );
+    for switch in host.hooks_switched_off() {
+        println!("warning: {switch}: registered hooks are not patched in and do not run");
+    }
     println!("{} hooks", report.hooks.len());
     for hook in &report.hooks {
         let flags: Vec<_> = hook.flags.iter().map(|f| format!("{f:?}")).collect();
