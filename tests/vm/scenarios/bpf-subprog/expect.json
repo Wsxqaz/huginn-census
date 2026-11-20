@@ -1,0 +1,14 @@
+{
+  "hooks": [
+    {
+      "desc": "subprogram symbol is part of its program's hook, not a hook missing from the IDR",
+      "match": {"class": "bpf_prog", "raw": {"name": "hgn_subprog"}},
+      "expect": {
+        "groups_include": ["A", "B"],
+        "observations_include": [
+          {"prog_name": "hgn_subprog_helper", "subprog": true}
+        ]
+      }
+    }
+  ]
+}

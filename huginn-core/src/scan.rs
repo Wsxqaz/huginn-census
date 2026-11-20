@@ -80,6 +80,9 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         }
     }
 
+    // Subprogram symbols belong to their program's hook, not hooks of their own.
+    inconsistency::fold_bpf_subprogs(&mut hooks);
+
     // ── attribution and verdict pass ────────────────────────────────────
     let meta = ScanMeta {
         ran_groups,
@@ -186,6 +189,57 @@ mod tests {
             .find(|h| h.kernel_ref == KernelRef::BpfProgTag("bb".into()))
             .unwrap();
         assert_eq!(bb.groups(), vec![SourceGroup::A]);
+    }
+
+    fn sym(tag: &str, name: &str, addr: &str) -> Observed {
+        Observed {
+            raw: serde_json::json!({ "prog_name": name, "addr": addr }),
+            ..prog(tag)
+        }
+    }
+
+    #[test]
+    fn subprog_symbol_joins_its_program() {
+        let collectors: Vec<Box<dyn Collector>> = vec![
+            Box::new(Fixed {
+                name: "bpf_prog_idr",
+                group: SourceGroup::A,
+                result: || {
+                    Ok(vec![Observed {
+                        raw: serde_json::json!({
+                            "name": "main",
+                            "jited_ksyms": ["0xffffffffc0001000", "0xffffffffc0002000"],
+                        }),
+                        ..prog("aa")
+                    }])
+                },
+            }),
+            Box::new(Fixed {
+                name: "bpf_kallsyms",
+                group: SourceGroup::B,
+                result: || {
+                    Ok(vec![
+                        sym("aa", "main", "0xffffffffc0001000"),
+                        sym("bb", "memset", "0xffffffffc0002000"),
+                        sym("cc", "hidden", "0xffffffffc0003000"),
+                    ])
+                },
+            }),
+        ];
+        let report = scan(&collectors, HostInfo::default());
+
+        let refs: Vec<_> = report.hooks.iter().map(|h| &h.kernel_ref).collect();
+        assert_eq!(
+            refs,
+            vec![
+                &KernelRef::BpfProgTag("aa".into()),
+                &KernelRef::BpfProgTag("cc".into())
+            ]
+        );
+        assert_ne!(report.hooks[0].verdict, Verdict::Inconsistent);
+        assert_eq!(report.hooks[0].observations.len(), 3);
+        assert_eq!(report.hooks[0].observations[2].raw["subprog"], true);
+        assert_eq!(report.hooks[1].verdict, Verdict::Inconsistent);
     }
 
     #[test]

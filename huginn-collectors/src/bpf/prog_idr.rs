@@ -129,7 +129,29 @@ fn prog_get_fd_by_id(id: u32) -> Result<RawFd, i32> {
 
 fn prog_get_info(fd: RawFd) -> Result<BpfProgInfo, i32> {
     // SAFETY: BpfProgInfo is repr(C) with no padding between fields we use.
+    let info: BpfProgInfo = unsafe { mem::zeroed() };
+    prog_get_info_into(fd, info)
+}
+
+/// Start addresses of the program's JITed image and of each of its BPF-to-BPF
+/// subprograms. Each gets its own `bpf_prog_<tag>_<func>` kallsyms symbol under
+/// its own tag, but only the program as a whole is in the IDR.
+fn prog_get_jited_ksyms(fd: RawFd, nr: u32) -> Result<Vec<u64>, i32> {
+    if nr == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ksyms = vec![0u64; nr as usize];
+    // SAFETY: as in prog_get_info; only the ksyms array is requested.
     let mut info: BpfProgInfo = unsafe { mem::zeroed() };
+    info.nr_jited_ksyms = nr;
+    info.jited_ksyms = ksyms.as_mut_ptr() as u64;
+    let info = prog_get_info_into(fd, info)?;
+    // The kernel reports its own count, which may be smaller than the buffer.
+    ksyms.truncate(info.nr_jited_ksyms.min(nr) as usize);
+    Ok(ksyms)
+}
+
+fn prog_get_info_into(fd: RawFd, mut info: BpfProgInfo) -> Result<BpfProgInfo, i32> {
     let mut attr = BpfAttrObjInfo {
         bpf_fd: fd as u32,
         info_len: mem::size_of::<BpfProgInfo>() as u32,
@@ -191,16 +213,19 @@ impl Collector for BpfProgIdr {
                 }
             };
 
-            let info = match prog_get_info(fd) {
+            let info = prog_get_info(fd).and_then(|info| {
+                let ksyms = prog_get_jited_ksyms(fd, info.nr_jited_ksyms)?;
+                Ok((info, ksyms))
+            });
+            unsafe { libc::close(fd) };
+            let (info, jited_ksyms) = match info {
                 Ok(i) => i,
                 Err(e) => {
-                    unsafe { libc::close(fd) };
                     return Err(CollectError::Skipped(format!(
                         "bpf_prog_idr: OBJ_GET_INFO({id}) errno {e}"
                     )));
                 }
             };
-            unsafe { libc::close(fd) };
 
             let tag_hex = info.tag.map(|b| format!("{b:02x}")).join("");
             // name is a NUL-terminated string of up to 16 bytes.
@@ -234,6 +259,11 @@ impl Collector for BpfProgIdr {
                     "btf_id":    info.btf_id,
                     "load_time": info.load_time,
                     "created_by_uid": info.created_by_uid,
+                    // Zeroed by the kernel unless the caller may see kernel addresses.
+                    "jited_ksyms": jited_ksyms
+                        .iter()
+                        .map(|a| format!("{a:#x}"))
+                        .collect::<Vec<_>>(),
                 }),
             });
         }
