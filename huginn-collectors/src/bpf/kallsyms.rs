@@ -10,7 +10,9 @@
 //! manipulation).
 //!
 //! Requires root or `kptr_restrict < 2` for addresses (addresses are zeroed
-//! when kptr_restrict=2, but symbol names are always present).
+//! when kptr_restrict=2, but symbol names are always present).  Addresses are
+//! kept so a BPF-to-BPF subprogram's symbol, which carries the subprogram's own
+//! tag, can be matched to its program's `jited_ksyms` from group A.
 //! Returns `Skipped` if the file is not readable.
 //!
 //! # JIT-off caveat
@@ -55,7 +57,10 @@ pub(crate) fn parse_kallsyms(text: &str) -> Vec<Observed> {
     for line in text.lines() {
         // Fields are whitespace-separated: addr type sym [module]
         let mut fields = line.split_whitespace();
-        let _addr = fields.next();
+        let Some(addr) = fields.next() else { continue };
+        let Ok(addr) = u64::from_str_radix(addr, 16) else {
+            continue;
+        };
         let _typ = fields.next();
         let Some(sym) = fields.next() else { continue };
 
@@ -83,6 +88,8 @@ pub(crate) fn parse_kallsyms(text: &str) -> Vec<Observed> {
             raw: json!({
                 "sym":       sym,
                 "prog_name": prog_name,
+                // Zero when kptr_restrict hides addresses.
+                "addr":      format!("{addr:#x}"),
             }),
         });
     }
@@ -116,6 +123,7 @@ ffffffffc0d00000 t bpf_prog_notallhex_123456789_prog
             KernelRef::BpfProgTag("deadbeef00112233".into())
         );
         assert_eq!(obs[0].raw["prog_name"], "cgroup_skb_egress");
+        assert_eq!(obs[0].raw["addr"], "0xffffffffc0a12345");
         assert_eq!(
             obs[0].raw["sym"],
             "bpf_prog_deadbeef00112233_cgroup_skb_egress"

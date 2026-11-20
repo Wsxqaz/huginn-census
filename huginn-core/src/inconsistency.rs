@@ -13,6 +13,12 @@
 //! - **C seen, A not seen** — a process holds an open fd for the prog, but the
 //!   prog doesn't appear in the IDR walk.  Same root cause.  → `Inconsistent`.
 //!
+//! Before these run, [`fold_bpf_subprogs`] moves the kallsyms symbols of
+//! BPF-to-BPF subprograms onto their program's hook. A subprogram's symbol
+//! carries its own tag, which the IDR never lists, but its address is one of
+//! the program's `jited_ksyms`. A symbol no IDR program claims stays where it
+//! is and is still B-not-A.
+//!
 //! # Benign-disagreement exceptions
 //! - **A seen, B not seen** — normal when JIT is off (`bpf_jit_enable=0`).
 //!   We only check this if group B actually produced at least one result
@@ -112,9 +118,9 @@
 //! the ftrace hook site to the BPF prog via the trampoline ID.  Cross-
 //! referencing that back to a BpfLink from group A is left for a later pass.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::model::{Flag, Hook, HookClass, SourceGroup, Verdict};
+use crate::model::{Flag, Hook, HookClass, KernelRef, SourceGroup, Verdict};
 
 /// Per-scan metadata used by the inconsistency checks.
 pub struct ScanMeta {
@@ -175,6 +181,68 @@ pub fn ftrace_patches_all<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> bool
             && o.raw.get("filter").and_then(|f| f.as_str()) == Some("all")
             && o.raw.get("enabled").and_then(|e| e.as_bool()) != Some(false)
     })
+}
+
+const PROG_IDR: &str = "bpf_prog_idr";
+const BPF_KALLSYMS: &str = "bpf_kallsyms";
+
+fn parse_addr(v: &serde_json::Value) -> Option<u64> {
+    let a = u64::from_str_radix(v.as_str()?.trim_start_matches("0x"), 16).ok()?;
+    // A zero address is a hidden one (kptr_restrict) and identifies nothing.
+    (a != 0).then_some(a)
+}
+
+/// Move kallsyms symbols of BPF-to-BPF subprograms onto the hook of the
+/// program that contains them, marked `"subprog": true`.
+///
+/// The kernel gives each subprogram its own `bpf_prog_<tag>_<func>` symbol
+/// under the subprogram's own tag, so without this every subprogram would be
+/// a hook of its own, seen by kallsyms and missing from the IDR. A symbol is
+/// a subprogram when its address is in some IDR program's `jited_ksyms`. A
+/// hook left with no observations is removed.
+pub fn fold_bpf_subprogs(hooks: &mut BTreeMap<(HookClass, KernelRef), Hook>) {
+    let mut parent_of: HashMap<u64, (HookClass, KernelRef)> = HashMap::new();
+    for (key, hook) in hooks.iter() {
+        if key.0 != HookClass::BpfProg {
+            continue;
+        }
+        for o in hook.observations.iter().filter(|o| o.source == PROG_IDR) {
+            let addrs = o.raw.get("jited_ksyms").and_then(|v| v.as_array());
+            for a in addrs.into_iter().flatten().filter_map(parse_addr) {
+                parent_of.entry(a).or_insert_with(|| key.clone());
+            }
+        }
+    }
+    if parent_of.is_empty() {
+        return;
+    }
+
+    let mut moved: Vec<((HookClass, KernelRef), crate::model::Observation)> = Vec::new();
+    for (key, hook) in hooks.iter_mut() {
+        if key.0 != HookClass::BpfProg {
+            continue;
+        }
+        for mut o in std::mem::take(&mut hook.observations) {
+            let parent = (o.source == BPF_KALLSYMS)
+                .then(|| o.raw.get("addr").and_then(parse_addr))
+                .flatten()
+                .and_then(|a| parent_of.get(&a))
+                .filter(|parent| *parent != key);
+            match parent {
+                Some(parent) => {
+                    o.raw["subprog"] = true.into();
+                    moved.push((parent.clone(), o));
+                }
+                None => hook.observations.push(o),
+            }
+        }
+    }
+    hooks.retain(|_, h| !h.observations.is_empty());
+    for (parent, o) in moved {
+        if let Some(h) = hooks.get_mut(&parent) {
+            h.observations.push(o);
+        }
+    }
 }
 
 /// Apply consistency checks to one hook.
@@ -1281,6 +1349,137 @@ mod tests {
             verdict: Verdict::Unexplained,
             flags: vec![],
         }
+    }
+
+    fn prog_hook(tag: &str, obs: &[(&str, serde_json::Value)]) -> crate::model::Hook {
+        let mut h = hook_with_groups(&[]);
+        h.kernel_ref = KernelRef::BpfProgTag(tag.into());
+        h.observations = obs
+            .iter()
+            .map(|(source, raw)| Observation {
+                source: source.to_string(),
+                group: if *source == PROG_IDR {
+                    SourceGroup::A
+                } else {
+                    SourceGroup::B
+                },
+                raw: raw.clone(),
+            })
+            .collect();
+        h
+    }
+
+    fn fold(
+        hooks: Vec<crate::model::Hook>,
+    ) -> BTreeMap<(HookClass, KernelRef), crate::model::Hook> {
+        let mut map: BTreeMap<_, _> = hooks
+            .into_iter()
+            .map(|h| ((h.class, h.kernel_ref.clone()), h))
+            .collect();
+        fold_bpf_subprogs(&mut map);
+        let m = meta(
+            &[SourceGroup::A, SourceGroup::B],
+            &[SourceGroup::A, SourceGroup::B],
+        );
+        for h in map.values_mut() {
+            check_hook(h, &m);
+        }
+        map
+    }
+
+    fn key(tag: &str) -> (HookClass, KernelRef) {
+        (HookClass::BpfProg, KernelRef::BpfProgTag(tag.into()))
+    }
+
+    fn idr_prog(ksyms: &[&str]) -> (&'static str, serde_json::Value) {
+        (PROG_IDR, json!({"name": "main", "jited_ksyms": ksyms}))
+    }
+
+    fn ksym(name: &str, addr: &str) -> (&'static str, serde_json::Value) {
+        (BPF_KALLSYMS, json!({"prog_name": name, "addr": addr}))
+    }
+
+    #[test]
+    fn subprog_symbols_fold_into_their_program() {
+        let hooks = fold(vec![
+            prog_hook(
+                "aa",
+                &[
+                    idr_prog(&["0xffffffffc0001000", "0xffffffffc0002000"]),
+                    ksym("main", "0xffffffffc0001000"),
+                ],
+            ),
+            // Two instances of the same memset subprogram in two programs share a tag.
+            prog_hook(
+                "bb",
+                &[
+                    ksym("memset", "0xffffffffc0002000"),
+                    ksym("memset", "0xffffffffc0004000"),
+                ],
+            ),
+            prog_hook(
+                "dd",
+                &[idr_prog(&["0xffffffffc0003000", "0xffffffffc0004000"])],
+            ),
+        ]);
+        assert_eq!(
+            hooks.keys().collect::<Vec<_>>(),
+            vec![&key("aa"), &key("dd")]
+        );
+        for h in hooks.values() {
+            assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
+        }
+        let sub: Vec<_> = hooks[&key("aa")]
+            .observations
+            .iter()
+            .filter(|o| o.raw["subprog"] == true)
+            .collect();
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].raw["prog_name"], "memset");
+        assert_eq!(
+            hooks[&key("dd")].groups(),
+            vec![SourceGroup::A, SourceGroup::B]
+        );
+    }
+
+    #[test]
+    fn symbol_no_program_claims_stays_inconsistent() {
+        let hooks = fold(vec![
+            prog_hook(
+                "aa",
+                &[idr_prog(&["0xffffffffc0001000", "0xffffffffc0002000"])],
+            ),
+            // Hidden from the IDR, along with its own subprogram.
+            prog_hook("cc", &[ksym("hidden", "0xffffffffc0005000")]),
+            prog_hook("ee", &[ksym("helper", "0xffffffffc0006000")]),
+            // Same tag as a subprogram of aa, but at an address aa doesn't own.
+            prog_hook(
+                "bb",
+                &[
+                    ksym("memset", "0xffffffffc0002000"),
+                    ksym("memset", "0xffffffffc0007000"),
+                ],
+            ),
+        ]);
+        for tag in ["bb", "cc", "ee"] {
+            let h = &hooks[&key(tag)];
+            assert_eq!(h.verdict, Verdict::Inconsistent, "{tag}");
+            assert_eq!(
+                h.props["inconsistency"],
+                "in kallsyms but not the bpf prog IDR"
+            );
+        }
+        assert_eq!(hooks[&key("bb")].observations.len(), 1);
+    }
+
+    #[test]
+    fn hidden_addresses_match_nothing() {
+        // kptr_restrict zeroes both views' addresses.
+        let hooks = fold(vec![
+            prog_hook("aa", &[idr_prog(&["0x0", "0x0"]), ksym("main", "0x0")]),
+            prog_hook("bb", &[ksym("memset", "0x0")]),
+        ]);
+        assert_eq!(hooks[&key("bb")].verdict, Verdict::Inconsistent);
     }
 
     #[test]
