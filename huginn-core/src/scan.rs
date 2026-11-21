@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::attribution;
 use crate::catalog;
 use crate::collector::{CollectError, Collector};
-use crate::inconsistency::{self, ScanMeta};
+use crate::inconsistency::{self, Reread, ScanMeta};
 use crate::model::{Hook, HookClass, KernelRef, Observation, SourceGroup, Verdict};
 use crate::report::{HostInfo, Report, SCHEMA_VERSION, SkippedCheck};
 
@@ -92,6 +92,8 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         }
     }
 
+    let rereads = reread_views(collectors, &hooks, &ran_sources);
+
     // Subprogram symbols belong to their program's hook, not hooks of their own.
     inconsistency::fold_bpf_subprogs(&mut hooks);
 
@@ -106,6 +108,7 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         progs_on_progs: inconsistency::progs_on_progs(hooks.values()),
         ftrace_enabled: host.ftrace_enabled,
         kprobes_enabled: host.kprobes_enabled,
+        rereads,
     };
     for hook in hooks.values_mut() {
         attribution::attribute_hook(hook);
@@ -132,6 +135,51 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         hooks,
         skipped,
     }
+}
+
+/// Read again the views of each [`inconsistency::VIEW_SETS`] class where
+/// some object is in some views and not others. They are read one after
+/// another (the module files, then the kernel-memory walks), and a module
+/// that loads or unloads in between is in some and not others. Within a
+/// scan the memory walks come from one snapshot, so it is the files' second
+/// read, taken after it, that settles this. A class is left out if a view
+/// that read completely the first time doesn't the second.
+fn reread_views(
+    collectors: &[Box<dyn Collector>],
+    hooks: &BTreeMap<(HookClass, KernelRef), Hook>,
+    ran_sources: &HashSet<String>,
+) -> HashMap<HookClass, Reread> {
+    let mut rereads = HashMap::new();
+    for &(class, views) in inconsistency::VIEW_SETS {
+        if !hooks.values().any(|h| {
+            h.class == class && inconsistency::views_disagree(h, views, ran_sources).is_some()
+        }) {
+            continue;
+        }
+        let mut again = Reread::default();
+        for c in collectors.iter().filter(|c| views.contains(&c.name())) {
+            let Ok((observed, gaps)) = c.collect_with_gaps() else {
+                continue;
+            };
+            if gaps.is_empty() {
+                again.ran.insert(c.name().to_string());
+            }
+            for o in observed.into_iter().filter(|o| o.class == class) {
+                again
+                    .seen
+                    .entry(o.kernel_ref)
+                    .or_default()
+                    .insert(c.name().to_string());
+            }
+        }
+        if views
+            .iter()
+            .all(|v| !ran_sources.contains(*v) || again.ran.contains(*v))
+        {
+            rereads.insert(class, again);
+        }
+    }
+    rereads
 }
 
 #[cfg(test)]
@@ -276,5 +324,122 @@ mod tests {
                 partial: false,
             }]
         );
+    }
+    /// A module view whose reads return `reads[0]`, `reads[1]`, ... (the
+    /// last one from then on); `None` fails the read.
+    struct Reads {
+        name: &'static str,
+        reads: Vec<Option<Vec<&'static str>>>,
+        calls: AtomicU64,
+    }
+
+    fn reads(name: &'static str, reads: Vec<Option<Vec<&'static str>>>) -> Box<dyn Collector> {
+        Box::new(Reads {
+            name,
+            reads,
+            calls: AtomicU64::new(0),
+        })
+    }
+
+    impl Collector for Reads {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn group(&self) -> SourceGroup {
+            SourceGroup::Other
+        }
+        fn collect(&self) -> Result<Vec<Observed>, CollectError> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed) as usize;
+            let read = &self.reads[n.min(self.reads.len() - 1)];
+            let Some(names) = read else {
+                return Err(CollectError::Skipped("gone".into()));
+            };
+            Ok(names
+                .iter()
+                .map(|m| Observed {
+                    class: HookClass::KernelModule,
+                    kernel_ref: KernelRef::Module(m.to_string()),
+                    attach_point: None,
+                    raw: serde_json::json!({}),
+                })
+                .collect())
+        }
+    }
+
+    fn module_verdict(collectors: &[Box<dyn Collector>], name: &str) -> Option<Verdict> {
+        scan(collectors, HostInfo::default())
+            .hooks
+            .into_iter()
+            .find(|h| h.kernel_ref == KernelRef::Module(name.into()))
+            .map(|h| h.verdict)
+    }
+
+    #[test]
+    fn module_loaded_mid_scan_is_not_hidden() {
+        // nf_tables loads after the module files are read, before the walks
+        let collectors = vec![
+            reads("proc_modules", vec![Some(vec![]), Some(vec!["nf_tables"])]),
+            reads("sys_module", vec![Some(vec![]), Some(vec!["nf_tables"])]),
+            reads("kmem_module_list", vec![Some(vec!["nf_tables"])]),
+            reads("kmem_mod_tree", vec![Some(vec!["nf_tables"])]),
+        ];
+        assert_ne!(
+            module_verdict(&collectors, "nf_tables"),
+            Some(Verdict::Inconsistent)
+        );
+    }
+
+    #[test]
+    fn module_unloaded_mid_scan_is_not_hidden() {
+        let collectors = vec![
+            reads("proc_modules", vec![Some(vec!["foo"]), Some(vec![])]),
+            reads("sys_module", vec![Some(vec!["foo"]), Some(vec![])]),
+            reads("kmem_module_list", vec![Some(vec![])]),
+            reads("kmem_mod_tree", vec![Some(vec![])]),
+        ];
+        assert_ne!(
+            module_verdict(&collectors, "foo"),
+            Some(Verdict::Inconsistent)
+        );
+    }
+
+    #[test]
+    fn module_hidden_in_both_reads_is_inconsistent() {
+        let collectors = vec![
+            reads("proc_modules", vec![Some(vec![])]),
+            reads("sys_module", vec![Some(vec!["rk"])]),
+            reads("kmem_module_list", vec![Some(vec![])]),
+            reads("kmem_mod_tree", vec![Some(vec!["rk"])]),
+        ];
+        assert_eq!(
+            module_verdict(&collectors, "rk"),
+            Some(Verdict::Inconsistent)
+        );
+    }
+
+    #[test]
+    fn failed_second_read_keeps_the_first_verdict() {
+        let collectors = vec![
+            reads("proc_modules", vec![Some(vec![]), None]),
+            reads("kmem_mod_tree", vec![Some(vec!["rk"])]),
+        ];
+        assert_eq!(
+            module_verdict(&collectors, "rk"),
+            Some(Verdict::Inconsistent)
+        );
+    }
+
+    #[test]
+    fn agreeing_views_are_read_once() {
+        let collectors = vec![
+            reads("proc_modules", vec![Some(vec!["a"])]),
+            reads("kmem_mod_tree", vec![Some(vec!["a"])]),
+        ];
+        let report = scan(&collectors, HostInfo::default());
+        assert_eq!(report.hooks[0].verdict, Verdict::Unexplained);
+        let hook = report.hooks.into_iter().next().unwrap();
+        let hooks = BTreeMap::from([((hook.class, hook.kernel_ref.clone()), hook)]);
+        let ran = ["proc_modules", "kmem_mod_tree"].map(String::from).into();
+        assert!(reread_views(&collectors, &hooks, &ran).is_empty());
     }
 }

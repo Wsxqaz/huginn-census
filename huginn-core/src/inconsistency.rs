@@ -56,6 +56,12 @@
 //! missing from others that ran → `Inconsistent`. Unlinking from `modules`
 //! hides a module from lsmod and kallsyms but not from `mod_tree` or sysfs.
 //!
+//! The views of modules and of livepatches are read one after another, so a
+//! module that loads or unloads mid-scan is in some and not others. When
+//! views disagree, [`crate::scan`] reads them all again after the rest of
+//! the scan ([`Reread`]), and only a disagreement the second read repeats is
+//! `Inconsistent`. A module hidden from a list stays hidden from it.
+//!
 //! For `Ftrace` hooks, `enabled_functions` (the patched call sites) against
 //! `kmem_ftrace_ops` (the registered callbacks and their filters):
 //! - a patched function no ftrace_ops filter covers, or an enabled ops filter
@@ -160,6 +166,17 @@ pub struct ScanMeta {
     pub ftrace_enabled: Option<bool>,
     /// debugfs `kprobes/enabled`, if it could be read.
     pub kprobes_enabled: Option<bool>,
+    /// Second reads of the [`VIEW_SETS`] whose views disagreed in this scan.
+    pub rereads: HashMap<HookClass, Reread>,
+}
+
+/// One more read of a class's views, taken after the scan's.
+#[derive(Debug, Default)]
+pub struct Reread {
+    /// Views that read completely the second time.
+    pub ran: HashSet<String>,
+    /// Which views saw each object the second time.
+    pub seen: HashMap<KernelRef, HashSet<String>>,
 }
 
 const DYNAMIC_EVENTS: &str = "tracefs_dynamic_events";
@@ -178,6 +195,12 @@ const KPROBES_MEMORY: &str = "kmem_kprobes";
 /// Pseudo-modules kallsyms files generated code under.
 const GENERATED: &[&str] = &["bpf", "__builtin__ftrace", "__builtin__kprobes"];
 const LIVEPATCH_VIEWS: &[&str] = &["sys_livepatch", "kmem_livepatch"];
+/// Classes whose objects should be in every one of several views of the
+/// same kernel list, and those views.
+pub const VIEW_SETS: &[(HookClass, &[&str])] = &[
+    (HookClass::KernelModule, MODULE_VIEWS),
+    (HookClass::Livepatch, LIVEPATCH_VIEWS),
+];
 const TRACEPOINTS: &str = "kmem_tracepoints";
 const LSM: &str = "kmem_lsm";
 const NOTIFIERS: &str = "kmem_notifiers";
@@ -438,26 +461,49 @@ fn mark_inconsistent(hook: &mut Hook, why: String) {
 
 /// A hook seen by some of `views` and missing from others that ran.
 fn check_views(hook: &mut Hook, meta: &ScanMeta, views: &[&str], noun: &str) {
-    let seen: Vec<&str> = views
-        .iter()
-        .copied()
-        .filter(|v| hook.observations.iter().any(|o| o.source == *v))
-        .collect();
+    let Some((seen, missing)) = views_disagree(hook, views, &meta.ran_sources) else {
+        return;
+    };
+    // The object loaded or went away between the views' first reads
+    if let Some(again) = meta.rereads.get(&hook.class) {
+        let saw = again.seen.get(&hook.kernel_ref);
+        if disagreement(views, &again.ran, |v| saw.is_some_and(|s| s.contains(v))).is_none() {
+            return;
+        }
+    }
+    mark_inconsistent(
+        hook,
+        format!(
+            "{noun} seen by {} but missing from {}",
+            seen.join(", "),
+            missing.join(", ")
+        ),
+    );
+}
+
+/// The views that saw `hook` and those that ran but didn't, if both are some.
+pub fn views_disagree<'a>(
+    hook: &Hook,
+    views: &[&'a str],
+    ran: &HashSet<String>,
+) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+    disagreement(views, ran, |v| {
+        hook.observations.iter().any(|o| o.source == v)
+    })
+}
+
+fn disagreement<'a>(
+    views: &[&'a str],
+    ran: &HashSet<String>,
+    saw: impl Fn(&str) -> bool,
+) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+    let seen: Vec<&str> = views.iter().copied().filter(|v| saw(v)).collect();
     let missing: Vec<&str> = views
         .iter()
         .copied()
-        .filter(|v| meta.ran_sources.contains(*v) && !seen.contains(v))
+        .filter(|v| ran.contains(*v) && !seen.contains(v))
         .collect();
-    if !seen.is_empty() && !missing.is_empty() {
-        mark_inconsistent(
-            hook,
-            format!(
-                "{noun} seen by {} but missing from {}",
-                seen.join(", "),
-                missing.join(", ")
-            ),
-        );
-    }
+    (!seen.is_empty() && !missing.is_empty()).then_some((seen, missing))
 }
 
 fn check_ftrace_views(hook: &mut Hook, meta: &ScanMeta) {
@@ -886,6 +932,7 @@ mod tests {
             progs_on_progs: HashSet::new(),
             ftrace_enabled: None,
             kprobes_enabled: None,
+            rereads: HashMap::new(),
         }
     }
 
