@@ -103,7 +103,7 @@ pub fn walk(k: &Kmem) -> Result<(Vec<Block>, Vec<String>), String> {
     let mut gaps = Vec::new();
     for &(chain, kind) in CHAINS {
         // Chains vary with kernel version and config; a missing one isn't a gap.
-        let addr = match k.syms.core_addrs(chain).as_slice() {
+        let addr = match k.syms().core_addrs(chain).as_slice() {
             [] => continue,
             [a] => *a,
             _ => {

@@ -26,7 +26,7 @@ pub mod tracepoints;
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use huginn_core::CollectError;
 use serde_json::{Value, json};
@@ -38,14 +38,39 @@ use ksyms::Ksyms;
 pub struct Kmem {
     pub kcore: Kcore,
     pub btf: Btf,
-    pub syms: Ksyms,
-    modules: OnceLock<modules::ModuleWalk>,
+    tables: Mutex<Tables>,
     module_btf: Mutex<HashMap<String, Result<&'static Btf, String>>>,
+}
+
+/// What changes while the kernel runs: kallsyms gains and loses symbols as
+/// BPF programs, trampolines and modules come and go (a trampoline is rebuilt
+/// at a new address whenever a program attaches to or leaves its function),
+/// and modules load. Read again for each scan, so a long-running process
+/// doesn't find a trampoline built since its first scan "in no module and
+/// with no symbol".
+struct Tables {
+    scan: u64,
+    syms: Arc<Ksyms>,
+    modules: Option<Arc<modules::ModuleWalk>>,
+}
+
+impl Tables {
+    fn refresh(&mut self, scan: u64, load: impl FnOnce() -> std::io::Result<Ksyms>) {
+        if self.scan == scan {
+            return;
+        }
+        if let Ok(syms) = load() {
+            self.syms = Arc::new(syms);
+        }
+        self.modules = None;
+        self.scan = scan;
+    }
 }
 
 static KMEM: OnceLock<Result<Kmem, String>> = OnceLock::new();
 
-/// The shared reader, opened once per process. Errors become `Skipped`.
+/// The shared reader, opened once per process (its symbol and module tables
+/// are read again for each scan). Errors become `Skipped`.
 pub fn get() -> Result<&'static Kmem, CollectError> {
     KMEM.get_or_init(open)
         .as_ref()
@@ -72,17 +97,38 @@ fn open() -> Result<Kmem, String> {
     Ok(Kmem {
         kcore,
         btf,
-        syms,
-        modules: OnceLock::new(),
+        tables: Mutex::new(Tables {
+            scan: huginn_core::scan::scan_number(),
+            syms: Arc::new(syms),
+            modules: None,
+        }),
         module_btf: Mutex::new(HashMap::new()),
     })
 }
 
 impl Kmem {
-    /// Both module walks, done once and shared by the module collectors and by
-    /// code-pointer resolution.
-    pub fn modules(&self) -> &modules::ModuleWalk {
-        self.modules.get_or_init(|| modules::walk(self))
+    /// The tables for the current scan, read again if a new one started. If
+    /// kallsyms can't be read again, the last copy is kept.
+    fn tables(&self) -> MutexGuard<'_, Tables> {
+        let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        t.refresh(huginn_core::scan::scan_number(), Ksyms::load);
+        t
+    }
+
+    /// `/proc/kallsyms`, as read for the current scan.
+    pub fn syms(&self) -> Arc<Ksyms> {
+        self.tables().syms.clone()
+    }
+
+    /// Both module walks, done once per scan and shared by the module
+    /// collectors and by code-pointer resolution.
+    pub fn modules(&self) -> Arc<modules::ModuleWalk> {
+        if let Some(m) = self.tables().modules.clone() {
+            return m;
+        }
+        // Not under the lock: the walk looks up globals through syms()
+        let walk = Arc::new(modules::walk(self));
+        self.tables().modules.get_or_insert(walk).clone()
     }
 
     /// Types for structs a module defines, e.g. nf_tables' `nft_chain`: vmlinux if
@@ -105,7 +151,7 @@ impl Kmem {
 
     /// A global the walker needs, by name. Must exist exactly once in the core kernel.
     pub fn global(&self, name: &str) -> Result<u64, String> {
-        match self.syms.core_addrs(name).as_slice() {
+        match self.syms().core_addrs(name).as_slice() {
             [a] => Ok(*a),
             [] => Err(format!("kallsyms has no {name} (CONFIG_KALLSYMS_ALL off?)")),
             _ => Err(format!("kallsyms has several symbols named {name}")),
@@ -163,13 +209,14 @@ impl Kmem {
     /// Name a code address and say what backs it: a kallsyms symbol, a module
     /// found only by walking memory, or nothing.
     pub fn resolve_code(&self, addr: u64) -> CodeRef {
+        let syms = self.syms();
         let within = |lo: u64, hi: u64| addr >= lo && addr < hi;
-        let core = |a: &str, b: &str| match (self.syms.core_addr(a), self.syms.core_addr(b)) {
+        let core = |a: &str, b: &str| match (syms.core_addr(a), syms.core_addr(b)) {
             (Some(lo), Some(hi)) => within(lo, hi),
             _ => false,
         };
         if (core("_stext", "_etext") || core("_sinittext", "_einittext"))
-            && let Some(s) = self.syms.nearest_in(addr, None)
+            && let Some(s) = syms.nearest_in(addr, None)
         {
             return CodeRef::named(addr, s.name.clone(), s.addr, None, Backing::Kallsyms);
         }
@@ -177,8 +224,7 @@ impl Kmem {
         if let Some((m, base)) = self.modules().module_at(addr) {
             let owner = m.name.clone();
             // Only a symbol of the owning module, inside the same region, names it.
-            if let Some(s) = self
-                .syms
+            if let Some(s) = syms
                 .nearest_in(addr, Some(&owner))
                 .filter(|s| s.addr >= base)
             {
@@ -208,7 +254,7 @@ impl Kmem {
 
         // JIT images and trampolines have kallsyms entries under pseudo-modules.
         const GENERATED: &[&str] = &["bpf", "__builtin__ftrace", "__builtin__kprobes"];
-        if let Some(s) = self.syms.nearest(addr)
+        if let Some(s) = syms.nearest(addr)
             && let Some(m) = &s.module
             && GENERATED.contains(&m.as_str())
             && addr - s.addr < 0x2000
@@ -332,4 +378,59 @@ pub fn list_nodes(kcore: &Kcore, head: u64, limit: usize) -> Result<Vec<u64>, St
             .map_err(|e| format!("list node {cur:#x}: {e}"))?;
     }
     Ok(nodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT_START: &str = "ffffffffc01c2400 t bpf_trampoline_6442513953\t[bpf]\n";
+    // The same function's trampoline, rebuilt elsewhere after another
+    // program attached to it
+    const REBUILT: &str = "ffffffffc020f580 t bpf_trampoline_6442513953\t[bpf]\n";
+
+    fn tables() -> Tables {
+        Tables {
+            scan: 1,
+            syms: Arc::new(Ksyms::parse(AT_START)),
+            modules: Some(Arc::new(modules::ModuleWalk {
+                list: None,
+                tree: None,
+            })),
+        }
+    }
+
+    fn names(t: &Tables, addr: u64) -> Option<String> {
+        t.syms
+            .nearest(addr)
+            .filter(|s| s.addr == addr)
+            .map(|s| s.name.clone())
+    }
+
+    #[test]
+    fn a_later_scan_reads_kallsyms_and_the_module_lists_again() {
+        let mut t = tables();
+        t.refresh(1, || panic!("read again within the same scan"));
+        assert!(t.modules.is_some());
+
+        t.refresh(2, || Ok(Ksyms::parse(REBUILT)));
+        assert_eq!(
+            names(&t, 0xffffffffc020f580).as_deref(),
+            Some("bpf_trampoline_6442513953")
+        );
+        assert_eq!(names(&t, 0xffffffffc01c2400), None);
+        assert!(t.modules.is_none(), "module walk kept from an earlier scan");
+        assert_eq!(t.scan, 2);
+    }
+
+    #[test]
+    fn kallsyms_that_cant_be_read_again_keeps_the_last_copy() {
+        let mut t = tables();
+        t.refresh(2, || Err(std::io::Error::other("gone")));
+        assert_eq!(
+            names(&t, 0xffffffffc01c2400).as_deref(),
+            Some("bpf_trampoline_6442513953")
+        );
+        assert!(t.modules.is_none());
+    }
 }

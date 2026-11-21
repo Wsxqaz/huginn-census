@@ -338,7 +338,8 @@ fn observed(m: &KModule) -> Observed {
 
 fn collect(which: fn(&ModuleWalk) -> &Option<WalkResult>) -> Result<Vec<Observed>, CollectError> {
     let k = super::get()?;
-    match which(k.modules()) {
+    let walks = k.modules();
+    match which(&walks) {
         Some(Ok(mods)) => Ok(mods.iter().map(observed).collect()),
         Some(Err(e)) => Err(CollectError::Skipped(e.clone())),
         None => Err(CollectError::Skipped("not walked".into())),
