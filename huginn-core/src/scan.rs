@@ -33,66 +33,80 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     let mut ran_groups: HashSet<SourceGroup> = HashSet::new();
     let mut groups_with_obs: HashSet<SourceGroup> = HashSet::new();
     let mut ran_sources: HashSet<String> = HashSet::new();
+    let mut rereads = HashMap::new();
+    // Where each class's views have all been read
+    let last_view: Vec<(usize, HookClass, &[&str])> = inconsistency::VIEW_SETS
+        .iter()
+        .filter_map(|&(class, views)| {
+            let last = collectors.iter().rposition(|c| views.contains(&c.name()))?;
+            Some((last, class, views))
+        })
+        .collect();
 
-    for collector in collectors {
-        let observed = match collector.collect_with_gaps() {
-            Ok((observed, gaps)) => {
-                // Cross-source checks compare complete views only.
-                if gaps.is_empty() {
-                    ran_sources.insert(collector.name().to_string());
+    for (i, collector) in collectors.iter().enumerate() {
+        'collect: {
+            let observed = match collector.collect_with_gaps() {
+                Ok((observed, gaps)) => {
+                    // Cross-source checks compare complete views only.
+                    if gaps.is_empty() {
+                        ran_sources.insert(collector.name().to_string());
+                    }
+                    skipped.extend(gaps.into_iter().map(|reason| SkippedCheck {
+                        collector: collector.name().to_string(),
+                        reason,
+                        partial: true,
+                    }));
+                    observed
                 }
-                skipped.extend(gaps.into_iter().map(|reason| SkippedCheck {
-                    collector: collector.name().to_string(),
-                    reason,
-                    partial: true,
-                }));
-                observed
-            }
-            Err(e) => {
-                let reason = match e {
-                    CollectError::Skipped(reason) => reason,
-                    CollectError::Failed(err) => format!("failed: {err}"),
-                };
-                skipped.push(SkippedCheck {
-                    collector: collector.name().to_string(),
-                    reason,
-                    partial: false,
-                });
-                continue;
-            }
-        };
+                Err(e) => {
+                    let reason = match e {
+                        CollectError::Skipped(reason) => reason,
+                        CollectError::Failed(err) => format!("failed: {err}"),
+                    };
+                    skipped.push(SkippedCheck {
+                        collector: collector.name().to_string(),
+                        reason,
+                        partial: false,
+                    });
+                    break 'collect;
+                }
+            };
 
-        ran_groups.insert(collector.group());
-        if !observed.is_empty() {
-            groups_with_obs.insert(collector.group());
+            ran_groups.insert(collector.group());
+            if !observed.is_empty() {
+                groups_with_obs.insert(collector.group());
+            }
+
+            for o in observed {
+                let hook = hooks
+                    .entry((o.class, o.kernel_ref.clone()))
+                    .or_insert_with(|| Hook {
+                        id: String::new(),
+                        class: o.class,
+                        kernel_ref: o.kernel_ref.clone(),
+                        attach_point: None,
+                        observations: Vec::new(),
+                        owner: None,
+                        props: BTreeMap::new(),
+                        verdict: Verdict::Unexplained,
+                        flags: Vec::new(),
+                    });
+                if hook.attach_point.is_none() {
+                    hook.attach_point = o.attach_point;
+                }
+                hook.observations.push(Observation {
+                    source: collector.name().to_string(),
+                    group: collector.group(),
+                    raw: o.raw,
+                });
+            }
         }
-
-        for o in observed {
-            let hook = hooks
-                .entry((o.class, o.kernel_ref.clone()))
-                .or_insert_with(|| Hook {
-                    id: String::new(),
-                    class: o.class,
-                    kernel_ref: o.kernel_ref.clone(),
-                    attach_point: None,
-                    observations: Vec::new(),
-                    owner: None,
-                    props: BTreeMap::new(),
-                    verdict: Verdict::Unexplained,
-                    flags: Vec::new(),
-                });
-            if hook.attach_point.is_none() {
-                hook.attach_point = o.attach_point;
+        for &(_, class, views) in last_view.iter().filter(|(last, ..)| *last == i) {
+            if let Some(again) = reread(collectors, class, views, &hooks, &ran_sources) {
+                rereads.insert(class, again);
             }
-            hook.observations.push(Observation {
-                source: collector.name().to_string(),
-                group: collector.group(),
-                raw: o.raw,
-            });
         }
     }
-
-    let rereads = reread_views(collectors, &hooks, &ran_sources);
 
     // Subprogram symbols belong to their program's hook, not hooks of their own.
     inconsistency::fold_bpf_subprogs(&mut hooks);
@@ -137,49 +151,48 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     }
 }
 
-/// Read again the views of each [`inconsistency::VIEW_SETS`] class where
-/// some object is in some views and not others. They are read one after
-/// another (the module files, then the kernel-memory walks), and a module
-/// that loads or unloads in between is in some and not others. Within a
-/// scan the memory walks come from one snapshot, so it is the files' second
-/// read, taken after it, that settles this. A class is left out if a view
-/// that read completely the first time doesn't the second.
-fn reread_views(
+/// Read `class`'s views again if some object is in some of them and not
+/// others. They are read one after another (the module files, then the
+/// kernel-memory walks), and a module that loads or unloads in between is
+/// in some and not others. This runs as soon as the last of them has, so a
+/// module hidden only for a moment is still hidden the second time. Within
+/// a scan the memory walks come from one snapshot, so it is the files'
+/// second read, taken after it, that settles a load or unload. None if
+/// nothing disagrees, or a view that read completely the first time
+/// doesn't the second.
+fn reread(
     collectors: &[Box<dyn Collector>],
+    class: HookClass,
+    views: &[&str],
     hooks: &BTreeMap<(HookClass, KernelRef), Hook>,
     ran_sources: &HashSet<String>,
-) -> HashMap<HookClass, Reread> {
-    let mut rereads = HashMap::new();
-    for &(class, views) in inconsistency::VIEW_SETS {
-        if !hooks.values().any(|h| {
-            h.class == class && inconsistency::views_disagree(h, views, ran_sources).is_some()
-        }) {
+) -> Option<Reread> {
+    if !hooks
+        .values()
+        .any(|h| h.class == class && inconsistency::views_disagree(h, views, ran_sources).is_some())
+    {
+        return None;
+    }
+    let mut again = Reread::default();
+    for c in collectors.iter().filter(|c| views.contains(&c.name())) {
+        let Ok((observed, gaps)) = c.collect_with_gaps() else {
             continue;
+        };
+        if gaps.is_empty() {
+            again.ran.insert(c.name().to_string());
         }
-        let mut again = Reread::default();
-        for c in collectors.iter().filter(|c| views.contains(&c.name())) {
-            let Ok((observed, gaps)) = c.collect_with_gaps() else {
-                continue;
-            };
-            if gaps.is_empty() {
-                again.ran.insert(c.name().to_string());
-            }
-            for o in observed.into_iter().filter(|o| o.class == class) {
-                again
-                    .seen
-                    .entry(o.kernel_ref)
-                    .or_default()
-                    .insert(c.name().to_string());
-            }
-        }
-        if views
-            .iter()
-            .all(|v| !ran_sources.contains(*v) || again.ran.contains(*v))
-        {
-            rereads.insert(class, again);
+        for o in observed.into_iter().filter(|o| o.class == class) {
+            again
+                .seen
+                .entry(o.kernel_ref)
+                .or_default()
+                .insert(c.name().to_string());
         }
     }
-    rereads
+    views
+        .iter()
+        .all(|v| !ran_sources.contains(*v) || again.ran.contains(*v))
+        .then_some(again)
 }
 
 #[cfg(test)]
@@ -440,6 +453,58 @@ mod tests {
         let hook = report.hooks.into_iter().next().unwrap();
         let hooks = BTreeMap::from([((hook.class, hook.kernel_ref.clone()), hook)]);
         let ran = ["proc_modules", "kmem_mod_tree"].map(String::from).into();
-        assert!(reread_views(&collectors, &hooks, &ran).is_empty());
+        let views = &["proc_modules", "kmem_mod_tree"];
+        assert!(reread(&collectors, HookClass::KernelModule, views, &hooks, &ran).is_none());
+    }
+
+    static UNHIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// `/proc/modules` lists `rk` once a later collector has run.
+    struct HiddenUntilLater;
+
+    impl Collector for HiddenUntilLater {
+        fn name(&self) -> &'static str {
+            "proc_modules"
+        }
+        fn group(&self) -> SourceGroup {
+            SourceGroup::Other
+        }
+        fn collect(&self) -> Result<Vec<Observed>, CollectError> {
+            let names = if UNHIDDEN.load(Ordering::Relaxed) {
+                vec!["rk"]
+            } else {
+                vec![]
+            };
+            reads("proc_modules", vec![Some(names)]).collect()
+        }
+    }
+
+    struct Later;
+
+    impl Collector for Later {
+        fn name(&self) -> &'static str {
+            "later"
+        }
+        fn group(&self) -> SourceGroup {
+            SourceGroup::Other
+        }
+        fn collect(&self) -> Result<Vec<Observed>, CollectError> {
+            UNHIDDEN.store(true, Ordering::Relaxed);
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn module_hidden_for_a_moment_is_inconsistent() {
+        // Read again straight after its views, not after the rest of the scan
+        let collectors: Vec<Box<dyn Collector>> = vec![
+            Box::new(HiddenUntilLater),
+            reads("sys_module", vec![Some(vec!["rk"])]),
+            Box::new(Later),
+        ];
+        assert_eq!(
+            module_verdict(&collectors, "rk"),
+            Some(Verdict::Inconsistent)
+        );
     }
 }
