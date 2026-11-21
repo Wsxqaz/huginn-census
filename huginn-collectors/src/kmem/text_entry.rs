@@ -174,7 +174,8 @@ pub fn walk(k: &Kmem) -> Result<(Vec<Patched>, Vec<String>), String> {
 
     let mut out = Vec::new();
     let mut last = None;
-    for s in k.syms.core_text() {
+    let syms = k.syms();
+    for s in syms.core_text() {
         if s.addr < lo || s.addr >= hi || last == Some(s.addr) || skipped_symbol(&s.name) {
             continue;
         }

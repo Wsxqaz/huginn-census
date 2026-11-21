@@ -55,8 +55,8 @@ fn layout(k: &Kmem) -> Result<Layout, String> {
         rp_kp: b.offset_of("kretprobe", "kp").map_err(e)?,
         rp_handler: b.offset_of("kretprobe", "handler").map_err(e)?,
         rp_entry_handler: b.offset_of("kretprobe", "entry_handler").map_err(e)?,
-        aggr_pre_handler: k.syms.core_addr("aggr_pre_handler"),
-        pre_handler_kretprobe: k.syms.core_addr("pre_handler_kretprobe"),
+        aggr_pre_handler: k.syms().core_addr("aggr_pre_handler"),
+        pre_handler_kretprobe: k.syms().core_addr("pre_handler_kretprobe"),
     })
 }
 

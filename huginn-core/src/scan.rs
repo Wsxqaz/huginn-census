@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::attribution;
@@ -8,9 +9,20 @@ use crate::inconsistency::{self, ScanMeta};
 use crate::model::{Hook, HookClass, KernelRef, Observation, SourceGroup, Verdict};
 use crate::report::{HostInfo, Report, SCHEMA_VERSION, SkippedCheck};
 
+static SCANS: AtomicU64 = AtomicU64::new(0);
+
+/// How many scans this process has started. Collectors that share kernel
+/// state read once for all of them (kallsyms, the module lists) key it by
+/// this, so a long-running process doesn't judge a later scan by an earlier
+/// scan's tables.
+pub fn scan_number() -> u64 {
+    SCANS.load(Ordering::Relaxed)
+}
+
 /// Run every collector, merge observations into hooks, attribute ownership,
 /// and assign verdicts.
 pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
+    SCANS.fetch_add(1, Ordering::Relaxed);
     let scanned_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
