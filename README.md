@@ -174,8 +174,11 @@ They need `CONFIG_PROC_KCORE`, `CONFIG_DEBUG_INFO_BTF` and
   or a module's own handler. A patched function no `ftrace_ops` covers, or an
   ops patching a function `enabled_functions` doesn't list, is `Inconsistent`.
   A callback that kallsyms can't name (a hidden module's memory, or memory no
-  module covers) also gets the `UnbackedCode` flag. A callback in a module
-  makes that module the hook's owner.
+  module covers) also gets the `UnbackedCode` flag. Code inside the memory of
+  a module on the kernel's module list is backed by that module even when
+  kallsyms has no symbol for it (WSL2 ships modules with stripped symbol
+  tables); the check goes by address and by the `struct module` on the list,
+  not by name. A callback in a module makes that module the hook's owner.
 - **Netfilter** hook tables are read in every namespace on
   `net_namespace_list`, including ones no process or mount reaches, and on
   kernels without `nfnetlink_hook` (such as Debian's). nft chains are named

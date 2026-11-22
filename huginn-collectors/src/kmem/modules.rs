@@ -43,19 +43,25 @@ pub type WalkResult = Result<Vec<KModule>, String>;
 
 impl ModuleWalk {
     /// The module whose memory contains `addr`, from either walk, with the base
-    /// of the region it falls in.
-    pub fn module_at(&self, addr: u64) -> Option<(&KModule, u64)> {
-        [&self.list, &self.tree]
-            .into_iter()
-            .flatten()
-            .flatten()
-            .flatten()
-            .find_map(|m| {
+    /// of the region it falls in and whether that `struct module` is linked on
+    /// the `modules` list.
+    ///
+    /// The tree is asked first: it is what the kernel attributes code with,
+    /// so a module off the list can't pass for a listed one that shares its
+    /// name or claims its memory. If the list couldn't be walked, no module
+    /// counts as listed.
+    pub fn module_at(&self, addr: u64) -> Option<(&KModule, u64, bool)> {
+        fn find(walk: &Option<WalkResult>, addr: u64) -> Option<(&KModule, u64)> {
+            walk.iter().flatten().flatten().find_map(|m| {
                 m.ranges
                     .iter()
                     .find(|&&(b, s)| addr >= b && addr < b + s)
                     .map(|&(b, _)| (m, b))
             })
+        }
+        let (m, base) = find(&self.tree, addr).or_else(|| find(&self.list, addr))?;
+        let mut list = self.list.iter().flatten().flatten();
+        Some((m, base, list.any(|l| l.addr == m.addr)))
     }
 }
 
@@ -389,29 +395,98 @@ mod tests {
 
     #[test]
     fn module_at_uses_either_walk() {
-        let m = |name: &str, base: u64| KModule {
-            addr: 0,
+        let listed = module(0xffffffffc0002000, "listed", &[0xffffffffc0000000]);
+        let hidden = module(0xffffffffc0102000, "hidden", &[0xffffffffc0100000]);
+        let w = ModuleWalk {
+            list: Some(Ok(vec![listed.clone()])),
+            tree: Some(Ok(vec![listed, hidden])),
+        };
+        assert_eq!(
+            at(&w, 0xffffffffc0000010),
+            Some(("listed".into(), 0xffffffffc0000000, true))
+        );
+        assert_eq!(
+            at(&w, 0xffffffffc0100fff),
+            Some(("hidden".into(), 0xffffffffc0100000, false))
+        );
+        assert_eq!(at(&w, 0xffffffffc0101000), None);
+    }
+
+    fn module(addr: u64, name: &str, bases: &[u64]) -> KModule {
+        KModule {
+            addr,
             name: name.into(),
             state: "Live".into(),
             taints: 0,
-            ranges: vec![(base, 0x1000)],
+            ranges: bases.iter().map(|&b| (b, 0x1000)).collect(),
             kallsyms: 0,
             tracepoints: (0, 0),
-        };
+        }
+    }
+
+    fn at(w: &ModuleWalk, addr: u64) -> Option<(String, u64, bool)> {
+        w.module_at(addr).map(|(m, b, l)| (m.name.clone(), b, l))
+    }
+
+    #[test]
+    fn listed_module_owns_every_one_of_its_regions() {
+        // 6.4+: text, data, rodata and init are separate allocations, and
+        // text can lie below the one address /proc/modules prints.
+        let m = module(
+            0xffffffffc0902000,
+            "br_netfilter",
+            &[0xffffffffc0800000, 0xffffffffc0900000, 0xffffffffc0a00000],
+        );
         let w = ModuleWalk {
-            list: Some(Ok(vec![m("listed", 0xffffffffc0000000)])),
-            tree: Some(Ok(vec![m("hidden", 0xffffffffc0100000)])),
+            list: Some(Ok(vec![m.clone()])),
+            tree: Some(Ok(vec![m.clone()])),
         };
-        let at = |a| w.module_at(a).map(|(m, b)| (m.name.clone(), b));
+        for base in [0xffffffffc0800000, 0xffffffffc0900000, 0xffffffffc0a00000] {
+            assert_eq!(
+                at(&w, base + 0x40),
+                Some(("br_netfilter".into(), base, true))
+            );
+        }
+        // Without CONFIG_MODULES_TREE_LOOKUP the list alone places it.
+        let w = ModuleWalk {
+            list: Some(Ok(vec![m])),
+            tree: Some(Err("no latch tree".into())),
+        };
         assert_eq!(
-            at(0xffffffffc0000010),
-            Some(("listed".into(), 0xffffffffc0000000))
+            at(&w, 0xffffffffc0800040),
+            Some(("br_netfilter".into(), 0xffffffffc0800000, true))
         );
+    }
+
+    #[test]
+    fn unlisted_module_named_after_a_listed_one_is_not_listed() {
+        let real = module(0xffffffffc0902000, "br_netfilter", &[0xffffffffc0800000]);
+        let fake = module(0xffffffffc0b02000, "br_netfilter", &[0xffffffffc0b00000]);
+        let w = ModuleWalk {
+            list: Some(Ok(vec![real.clone()])),
+            tree: Some(Ok(vec![real.clone(), fake.clone()])),
+        };
         assert_eq!(
-            at(0xffffffffc0100fff),
-            Some(("hidden".into(), 0xffffffffc0100000))
+            at(&w, 0xffffffffc0b00040),
+            Some(("br_netfilter".into(), 0xffffffffc0b00000, false))
         );
-        assert_eq!(at(0xffffffffc0101000), None);
+
+        // Nor does a listed module whose ranges were made to cover it vouch
+        // for it: the tree says whose memory it is.
+        let mut cover = real;
+        cover.ranges.push((0xffffffffc0b00000, 0x1000));
+        let w = ModuleWalk {
+            list: Some(Ok(vec![cover.clone()])),
+            tree: Some(Ok(vec![fake.clone(), cover])),
+        };
+        assert_eq!(at(&w, 0xffffffffc0b00040).map(|(_, _, l)| l), Some(false));
+
+        // A list that couldn't be read vouches for nothing.
+        let w = ModuleWalk {
+            list: Some(Err("changed during read".into())),
+            tree: Some(Ok(vec![fake])),
+        };
+        assert_eq!(at(&w, 0xffffffffc0b00040).map(|(_, _, l)| l), Some(false));
     }
 
     #[test]
