@@ -207,7 +207,7 @@ impl Kmem {
     }
 
     /// Name a code address and say what backs it: a kallsyms symbol, a module
-    /// found only by walking memory, or nothing.
+    /// on the `modules` list, a module found only by walking memory, or nothing.
     pub fn resolve_code(&self, addr: u64) -> CodeRef {
         let syms = self.syms();
         let within = |lo: u64, hi: u64| addr >= lo && addr < hi;
@@ -221,7 +221,7 @@ impl Kmem {
             return CodeRef::named(addr, s.name.clone(), s.addr, None, Backing::Kallsyms);
         }
 
-        if let Some((m, base)) = self.modules().module_at(addr) {
+        if let Some((m, base, listed)) = self.modules().module_at(addr) {
             let owner = m.name.clone();
             // Only a symbol of the owning module, inside the same region, names it.
             if let Some(s) = syms
@@ -236,18 +236,23 @@ impl Kmem {
                     Backing::Kallsyms,
                 );
             }
-            // The module's memory exists but kallsyms doesn't list it: kallsyms
-            // walks the same `modules` list a hiding module unlinks itself from.
-            // Its own symbol table still names the code.
+            // The module's memory exists but kallsyms doesn't name the code.
+            // On the `modules` list, its symbol table was stripped (WSL2 ships
+            // its modules that way). Off it, the module unlinked itself, and
+            // kallsyms walks that same list. Its own symbol table may still
+            // name the code.
+            let backing = if listed {
+                Backing::ModuleList
+            } else {
+                Backing::ModuleMemoryOnly
+            };
             return match modules::module_symbol(self, m, addr).filter(|(_, a)| *a >= base) {
-                Some((name, at)) => {
-                    CodeRef::named(addr, name, at, Some(owner), Backing::ModuleMemoryOnly)
-                }
+                Some((name, at)) => CodeRef::named(addr, name, at, Some(owner), backing),
                 None => CodeRef {
                     addr,
                     symbol: None,
                     module: Some(owner),
-                    backing: Backing::ModuleMemoryOnly,
+                    backing,
                 },
             };
         }
@@ -289,8 +294,13 @@ pub struct NetNs {
 pub enum Backing {
     /// kallsyms names it.
     Kallsyms,
-    /// Inside a module found by walking memory, but /proc/kallsyms has no symbol
-    /// for it (the symbol, if any, comes from the module's own table).
+    /// Inside the memory of a module linked on the `modules` list, but
+    /// /proc/kallsyms has no symbol for it: the module's symbol table is
+    /// stripped.
+    ModuleList,
+    /// Inside a module found by walking memory that is not on the `modules`
+    /// list, so /proc/kallsyms has no symbol for it (the symbol, if any, comes
+    /// from the module's own table).
     ModuleMemoryOnly,
     /// Not core text, not any module, not generated code.
     None,
@@ -344,6 +354,7 @@ impl CodeRef {
             "module": self.module,
             "backing": match self.backing {
                 Backing::Kallsyms => "kallsyms",
+                Backing::ModuleList => "module_list",
                 Backing::ModuleMemoryOnly => "module_memory_only",
                 Backing::None => "none",
             },

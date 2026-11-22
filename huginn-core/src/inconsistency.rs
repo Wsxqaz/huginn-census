@@ -542,9 +542,11 @@ fn check_ftrace_views(hook: &mut Hook, meta: &ScanMeta) {
     }
 }
 
-/// Flag code pointers that kallsyms can't name. `fields` are (display, ref)
-/// pairs in the raw data of `source`'s observations: member names, or
-/// `/array/*/member` for one pair per array element.
+/// Flag code pointers nothing the kernel lists accounts for: no kallsyms
+/// symbol and no module on the module list (`module_list` backing is a listed
+/// module with a stripped symbol table, which is backed). `fields` are
+/// (display, ref) pairs in the raw data of `source`'s observations: member
+/// names, or `/array/*/member` for one pair per array element.
 fn check_code(hook: &mut Hook, source: &str, fields: &[(&str, &str)], noun: &str) {
     let mut unbacked = Vec::new();
     for o in hook.observations.iter().filter(|o| o.source == source) {
@@ -554,7 +556,7 @@ fn check_code(hook: &mut Hook, source: &str, fields: &[(&str, &str)], noun: &str
                     Some("module_memory_only") => unbacked.push((
                         code.clone(),
                         format!(
-                            "{noun} {code} lies in module {}, which kallsyms and the module list don't show",
+                            "{noun} {code} lies in module {}, which is in kernel memory but not on the module list",
                             r["module"].as_str().unwrap_or("?")
                         ),
                     )),
@@ -630,8 +632,10 @@ fn check_lsm_slots(hook: &mut Hook) {
             );
             let func = s["func"].as_str().unwrap_or("?");
             let call = s["static_call"].as_str().unwrap_or("nothing");
-            if s["func_ref"]["backing"] == "kallsyms"
-                && let Some(m) = s["func_ref"]["module"].as_str()
+            if matches!(
+                s["func_ref"]["backing"].as_str(),
+                Some("kallsyms" | "module_list")
+            ) && let Some(m) = s["func_ref"]["module"].as_str()
                 && !GENERATED.contains(&m)
             {
                 why.push(format!(
@@ -1467,6 +1471,64 @@ mod tests {
         assert_eq!(
             h.flags,
             vec![Flag::UnbackedCode("hgn_kbd [hgn_hook]".into())]
+        );
+    }
+
+    fn netdev_notifier(backing: &str) -> crate::model::Hook {
+        hook_of(
+            HookClass::Notifier,
+            &[(
+                NOTIFIERS,
+                json!({"chain": "netdev_chain", "callbacks": [
+                    {"func": "0xffffffffc0801040 [br_netfilter]",
+                     "func_ref": {"backing": backing, "module": "br_netfilter"}},
+                ]}),
+            )],
+        )
+    }
+
+    #[test]
+    fn code_in_listed_module_without_symbols_is_backed() {
+        // WSL2's modules have stripped symbol tables: kallsyms names none of
+        // br_netfilter's static functions, but the module list links it.
+        let mut h = netdev_notifier("module_list");
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
+        assert!(h.flags.is_empty(), "{:?}", h.flags);
+        assert!(!h.props.contains_key("inconsistency"));
+    }
+
+    #[test]
+    fn code_in_module_off_the_list_is_unbacked() {
+        // The same pointer in a module of the same name that memory has and
+        // the module list doesn't.
+        let mut h = netdev_notifier("module_memory_only");
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.flags,
+            vec![Flag::UnbackedCode(
+                "0xffffffffc0801040 [br_netfilter]".into()
+            )]
+        );
+        assert_eq!(
+            h.props["inconsistency"],
+            "notifier callback 0xffffffffc0801040 [br_netfilter] lies in module br_netfilter, \
+             which is in kernel memory but not on the module list"
+        );
+    }
+
+    #[test]
+    fn lsm_hook_in_listed_module_without_symbols_is_still_not_built_in() {
+        let mut h = lsm(
+            "apparmor",
+            json!([{"hook": "file_open", "slot": 1, "func": "0xffffffffc0801040 [rk]",
+                    "func_ref": {"backing": "module_list", "module": "rk"}}]),
+        );
+        check_hook(&mut h, &meta(&[], &[]));
+        assert_eq!(
+            h.props["inconsistency"],
+            "file_open slot 1: apparmor hook 0xffffffffc0801040 [rk] is in module rk, but LSMs are built in"
         );
     }
 
