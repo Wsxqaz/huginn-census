@@ -52,6 +52,8 @@ struct Tables {
     scan: u64,
     syms: Arc<Ksyms>,
     modules: Option<Arc<modules::ModuleWalk>>,
+    /// The kernel's `bpf_kallsyms` list, walked at most once per scan
+    bpf_ksyms: Option<Arc<Vec<BpfKsym>>>,
 }
 
 impl Tables {
@@ -63,6 +65,7 @@ impl Tables {
             self.syms = Arc::new(syms);
         }
         self.modules = None;
+        self.bpf_ksyms = None;
         self.scan = scan;
     }
 }
@@ -101,6 +104,7 @@ fn open() -> Result<Kmem, String> {
             scan: huginn_core::scan::scan_number(),
             syms: Arc::new(syms),
             modules: None,
+            bpf_ksyms: None,
         }),
         module_btf: Mutex::new(HashMap::new()),
     })
@@ -129,6 +133,54 @@ impl Kmem {
         // Not under the lock: the walk looks up globals through syms()
         let walk = Arc::new(modules::walk(self));
         self.tables().modules.get_or_insert(walk).clone()
+    }
+
+    /// Every entry on the kernel's `bpf_kallsyms` list: JIT images of BPF
+    /// programs and subprograms, trampolines and dispatchers. `/proc/kallsyms`
+    /// prints this same list, except when `net.core.bpf_jit_harden` is set or
+    /// `bpf_jit_kallsyms` is 0 (RHEL and AlmaLinux default to hardening on),
+    /// when it prints none of it. Read from memory, it names the code anyway.
+    /// Walked once per scan, and only when kallsyms left an address unnamed.
+    pub fn bpf_ksyms(&self) -> Arc<Vec<BpfKsym>> {
+        if let Some(k) = self.tables().bpf_ksyms.clone() {
+            return k;
+        }
+        // Not under the lock: the walk looks up its global through syms()
+        let walk = Arc::new(self.walk_bpf_ksyms().unwrap_or_default());
+        self.tables().bpf_ksyms.get_or_insert(walk).clone()
+    }
+
+    fn walk_bpf_ksyms(&self) -> Result<Vec<BpfKsym>, String> {
+        const MAX_BPF_KSYMS: usize = 65536;
+        const NAME_MAX: usize = 128;
+        let b = &self.btf;
+        let e = |e: btf::BtfError| e.to_string();
+        let start = b.offset_of("bpf_ksym", "start").map_err(e)?;
+        let end = b.offset_of("bpf_ksym", "end").map_err(e)?;
+        let name = b.offset_of("bpf_ksym", "name").map_err(e)?;
+        let lnode = b.offset_of("bpf_ksym", "lnode").map_err(e)?;
+        let head = self.global("bpf_kallsyms")?;
+        let mut out = Vec::new();
+        for node in list_nodes(&self.kcore, head, MAX_BPF_KSYMS)? {
+            let ksym = node - lnode;
+            let (Ok(lo), Ok(hi)) = (self.kcore.u64(ksym + start), self.kcore.u64(ksym + end))
+            else {
+                continue;
+            };
+            if hi <= lo {
+                continue;
+            }
+            let name = self
+                .kcore
+                .cstr_array(ksym + name, NAME_MAX)
+                .unwrap_or_default();
+            out.push(BpfKsym {
+                start: lo,
+                end: hi,
+                name,
+            });
+        }
+        Ok(out)
     }
 
     /// Types for structs a module defines, e.g. nf_tables' `nft_chain`: vmlinux if
@@ -273,6 +325,23 @@ impl Kmem {
             );
         }
 
+        // Hidden from kallsyms by BPF JIT hardening, but on the kernel's own
+        // list. Both lists are the same `bpf_kallsyms`, so this is as good a
+        // name as kallsyms would have given.
+        if let Some(k) = self
+            .bpf_ksyms()
+            .iter()
+            .find(|k| addr >= k.start && addr < k.end)
+        {
+            return CodeRef::named(
+                addr,
+                k.name.clone(),
+                k.start,
+                Some("bpf".into()),
+                Backing::BpfKsyms,
+            );
+        }
+
         CodeRef {
             addr,
             symbol: None,
@@ -280,6 +349,15 @@ impl Kmem {
             backing: Backing::None,
         }
     }
+}
+
+/// One entry of the kernel's `bpf_kallsyms` list (`struct bpf_ksym`)
+#[derive(Debug, Clone, PartialEq)]
+pub struct BpfKsym {
+    pub start: u64,
+    pub end: u64,
+    /// `bpf_prog_<tag>_<name>`, `bpf_trampoline_<key>`, `bpf_dispatcher_<name>`
+    pub name: String,
 }
 
 pub struct NetNs {
@@ -302,6 +380,9 @@ pub enum Backing {
     /// list, so /proc/kallsyms has no symbol for it (the symbol, if any, comes
     /// from the module's own table).
     ModuleMemoryOnly,
+    /// JIT code on the kernel's `bpf_kallsyms` list that /proc/kallsyms
+    /// doesn't print, because BPF JIT hardening hides it
+    BpfKsyms,
     /// Not core text, not any module, not generated code.
     None,
 }
@@ -356,6 +437,7 @@ impl CodeRef {
                 Backing::Kallsyms => "kallsyms",
                 Backing::ModuleList => "module_list",
                 Backing::ModuleMemoryOnly => "module_memory_only",
+                Backing::BpfKsyms => "bpf_ksyms",
                 Backing::None => "none",
             },
         })
@@ -408,6 +490,7 @@ mod tests {
                 list: None,
                 tree: None,
             })),
+            bpf_ksyms: Some(Arc::new(Vec::new())),
         }
     }
 

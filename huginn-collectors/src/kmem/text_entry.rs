@@ -136,6 +136,8 @@ fn target_is_expected(t: &CodeRef) -> bool {
     match (&t.backing, t.module.as_deref()) {
         (Backing::Kallsyms, None) => true,
         (Backing::Kallsyms, Some(m)) => GENERATED.contains(&m),
+        // A trampoline kallsyms hides under BPF JIT hardening
+        (Backing::BpfKsyms, _) => true,
         _ => false,
     }
 }
@@ -266,6 +268,26 @@ mod tests {
     fn pad(mut v: Vec<u8>) -> Vec<u8> {
         v.resize(WINDOW, 0xcc);
         v
+    }
+
+    fn target(backing: Backing, module: Option<&str>) -> CodeRef {
+        CodeRef {
+            addr: 0xffff_ffff_c008_aa40,
+            symbol: Some("bpf_trampoline_6442527655".into()),
+            module: module.map(str::to_string),
+            backing,
+        }
+    }
+
+    #[test]
+    fn hidden_bpf_trampolines_are_expected_targets() {
+        assert!(target_is_expected(&target(Backing::Kallsyms, Some("bpf"))));
+        assert!(target_is_expected(&target(Backing::BpfKsyms, Some("bpf"))));
+        assert!(!target_is_expected(&target(Backing::None, None)));
+        assert!(!target_is_expected(&target(
+            Backing::ModuleMemoryOnly,
+            Some("x")
+        )));
     }
 
     #[test]
