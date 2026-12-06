@@ -69,9 +69,55 @@ fn sha256_file(path: &str) -> Option<String> {
 
 // ── package attribution ────────────────────────────────────────────────────
 
-/// Return the RPM package that owns `path`, or None.
-/// Falls back to dpkg-query on non-RPM systems.
+/// Return the package that owns `path`, or None: `rpm -qf`, else
+/// `dpkg-query -S`.
+///
+/// On a merged-/usr host `/lib`, `/bin` and `/sbin` are symlinks into
+/// `/usr`, and the package database records only the spelling the package
+/// shipped. Ubuntu's kernel packages ship `/usr/lib/modules/...` while
+/// `modinfo` reports `/lib/modules/...`, so asking for the reported path
+/// alone finds no owner. The other spelling is tried too, but only when
+/// both name the same file, so a split-/usr host never borrows an owner.
 pub fn pkg_for_exe(path: &str) -> Option<String> {
+    path_spellings(path).iter().find_map(|p| pkg_for_path(p))
+}
+
+/// `path`, then its other merged-/usr spelling when that is the same file
+fn path_spellings(path: &str) -> Vec<String> {
+    let mut out = vec![path.to_string()];
+    if let Some(alt) = usr_alias(path)
+        && same_file(path, &alt)
+    {
+        out.push(alt);
+    }
+    out
+}
+
+/// The other spelling of `path` across the merged-/usr symlinks:
+/// `/lib/x` <-> `/usr/lib/x`, and likewise for lib64, bin and sbin
+fn usr_alias(path: &str) -> Option<String> {
+    const DIRS: [&str; 4] = ["lib", "lib64", "bin", "sbin"];
+    for d in DIRS {
+        if let Some(rest) = path.strip_prefix(&format!("/usr/{d}/")) {
+            return Some(format!("/{d}/{rest}"));
+        }
+        if let Some(rest) = path.strip_prefix(&format!("/{d}/")) {
+            return Some(format!("/usr/{d}/{rest}"));
+        }
+    }
+    None
+}
+
+fn same_file(a: &str, b: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// The package the database records for exactly `path`
+fn pkg_for_path(path: &str) -> Option<String> {
     // A missing rpm binary must fall through to dpkg, not end the lookup.
     if let Ok(out) = Command::new("rpm")
         .args(["-qf", "--queryformat", "%{NAME}", path])
@@ -87,17 +133,24 @@ pub fn pkg_for_exe(path: &str) -> Option<String> {
         .args(["-S", path])
         .output()
         .ok()?;
-    if out.status.success() {
-        let line = String::from_utf8_lossy(&out.stdout);
-        // "package: /path" format
-        if let Some((pkg, _)) = line.trim().split_once(':') {
-            return Some(pkg.trim().to_string());
-        }
+    if !out.status.success() {
+        return None;
     }
-    None
+    parse_dpkg_search(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Return the RPM package that owns a kernel module by name.
+/// The owning package from `dpkg-query -S` output: lines of
+/// `pkg[:arch][, pkg2...]: /path`, plus `diversion by ...` lines to skip
+fn parse_dpkg_search(out: &str) -> Option<String> {
+    out.lines()
+        .filter(|l| !l.starts_with("diversion "))
+        .find_map(|l| l.split_once(": ").map(|(pkgs, _)| pkgs))
+        .and_then(|pkgs| pkgs.split(", ").next())
+        .map(|p| p.split(':').next().unwrap_or(p).trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
+/// Return the package that owns a kernel module by name.
 /// Looks up the module's on-disk path with `modinfo` first.
 pub fn pkg_for_module(name: &str) -> Option<String> {
     let out = Command::new("modinfo")
@@ -336,6 +389,48 @@ fn pkg_verdict(owner: &Owner) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usr_alias_maps_both_ways() {
+        assert_eq!(
+            usr_alias("/lib/modules/7.0.0/kernel/x.ko.zst").as_deref(),
+            Some("/usr/lib/modules/7.0.0/kernel/x.ko.zst")
+        );
+        assert_eq!(
+            usr_alias("/usr/lib/modules/7.0.0/kernel/x.ko").as_deref(),
+            Some("/lib/modules/7.0.0/kernel/x.ko")
+        );
+        assert_eq!(usr_alias("/usr/sbin/sshd").as_deref(), Some("/sbin/sshd"));
+        assert_eq!(
+            usr_alias("/lib64/ld-linux-x86-64.so.2").as_deref(),
+            Some("/usr/lib64/ld-linux-x86-64.so.2")
+        );
+        assert_eq!(usr_alias("/libexec/x"), None);
+        assert_eq!(usr_alias("/opt/x"), None);
+        assert_eq!(usr_alias("/usr/share/x"), None);
+    }
+
+    #[test]
+    fn alias_needs_the_same_file() {
+        // Different files: no alias tried
+        let s = path_spellings("/no/such/path");
+        assert_eq!(s, vec!["/no/such/path".to_string()]);
+    }
+
+    #[test]
+    fn parses_dpkg_search_output() {
+        assert_eq!(parse_dpkg_search("linux-modules-7.0.0-44-generic: /usr/lib/modules/7.0.0-44-generic/kernel/x.ko.zst\n").as_deref(), Some("linux-modules-7.0.0-44-generic"));
+        assert_eq!(
+            parse_dpkg_search("libc6:amd64: /usr/lib/x86_64-linux-gnu/libc.so.6\n").as_deref(),
+            Some("libc6")
+        );
+        assert_eq!(parse_dpkg_search("diversion by dash from: /bin/sh\ndiversion by dash to: /bin/sh.distrib\ndash: /bin/sh\n").as_deref(), Some("dash"));
+        assert_eq!(
+            parse_dpkg_search("a, b: /usr/share/doc\n").as_deref(),
+            Some("a")
+        );
+        assert_eq!(parse_dpkg_search(""), None);
+    }
 
     #[test]
     fn sha256_is_hex_64_chars() {
