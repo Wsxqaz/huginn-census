@@ -126,7 +126,11 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     };
     for hook in hooks.values_mut() {
         attribution::attribute_hook(hook);
-        catalog::apply_catalog(hook);
+    }
+    // The kernel's own programs are known only when each is the only one
+    let kernel_progs = catalog::kernel_prog_counts(hooks.values());
+    for hook in hooks.values_mut() {
+        catalog::apply_catalog(hook, &kernel_progs);
         // Inconsistency check runs last: it may override verdict to Inconsistent.
         inconsistency::check_hook(hook, &meta);
     }

@@ -37,3 +37,15 @@ pkg_prefixes:     # Prefixes of the RPM or dpkg package name
 1. Copy an existing `.yaml` file and adjust the fields.
 2. Mirror the entry in `huginn-core/src/catalog.rs` `CATALOG` constant
    (until a build-script codegen step generates it automatically).
+
+## The kernel's own programs
+
+Some BPF programs are loaded by the kernel itself, and no process holds them
+(HID-BPF's `hid_tail_call` on 6.3-6.10, bpf_preload's `dump_bpf_map` and
+`dump_bpf_prog` iterators). They have no executable or package to match, so
+they are listed in `KERNEL_PROGS` in `huginn-core/src/catalog.rs` instead, by
+name, program type and the kernel function they attach to (resolved from
+`attach_btf_id` in the kernel's BTF). All three must match, no process
+may hold the program, and it must be the only program in the scan that
+matches: the kernel loads one of each, so with a copy beside it neither is
+known.
