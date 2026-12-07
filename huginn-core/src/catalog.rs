@@ -99,6 +99,15 @@ pub static CATALOG: &[CatalogEntry] = &[
         exe_substrings: &["/heimdall-agent"],
         pkg_prefixes: &["heimdall"],
     },
+    // Socket filters on its DHCP (n-dhcp4) and ARP (n-acd) packet sockets,
+    // held through the sockets (kmem_socket_filters names the process)
+    CatalogEntry {
+        name: "NetworkManager",
+        vendor: "NetworkManager",
+        prog_name_pats: &[],
+        exe_substrings: &["/NetworkManager"],
+        pkg_prefixes: &["NetworkManager"],
+    },
     CatalogEntry {
         name: "tc (iproute2)",
         vendor: "iproute2",
@@ -410,6 +419,14 @@ mod tests {
         assert!(lookup(Some("/tmp/x"), Some("socket_connect")).is_none());
         assert!(lookup(None, Some("")).is_none());
         assert!(lookup(None, None).is_none());
+    }
+
+    #[test]
+    fn networkmanager_socket_filter_matched_by_exe() {
+        // n-acd's ARP filter: unnamed, held by NetworkManager through its socket
+        let mut h = make_hook(HookClass::BpfProg, "", "/usr/sbin/NetworkManager", "");
+        apply_alone(&mut h);
+        assert_eq!(h.verdict, Verdict::Known);
     }
 
     #[test]

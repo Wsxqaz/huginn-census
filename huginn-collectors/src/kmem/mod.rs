@@ -20,6 +20,7 @@ pub mod lsm;
 pub mod modules;
 pub mod netfilter;
 pub mod notifiers;
+pub mod sockets;
 pub mod text_entry;
 pub mod tracepoints;
 

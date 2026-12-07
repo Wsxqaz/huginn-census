@@ -1,0 +1,8 @@
+name: "NetworkManager"
+vendor: "NetworkManager"
+# No prog_name_pats: its socket filters (n-dhcp4, n-acd) are unnamed, and
+# held only through the sockets they're attached to (kmem_socket_filters).
+exe_substrings:
+  - "/NetworkManager"
+pkg_prefixes:
+  - "NetworkManager"

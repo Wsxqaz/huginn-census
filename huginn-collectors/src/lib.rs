@@ -25,6 +25,7 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(bpf::kallsyms::BpfKallsyms),
         Box::new(bpf::link_idr::BpfLinkIdr),
         Box::new(proc_bpf_fdinfo::ProcBpfFdinfo),
+        Box::new(kmem::sockets::KmemSocketFilters),
         Box::new(fanotify::ProcFanotify),
         Box::new(nfnetlink::NfnetlinkHooks),
         Box::new(kmem::netfilter::KmemNfHooks),
