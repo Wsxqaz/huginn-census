@@ -4,13 +4,16 @@
 //! Requires root (CAP_BPF or CAP_SYS_ADMIN).  Returns `Skipped` if the first
 //! syscall returns EPERM / EACCES, so unprivileged runs degrade cleanly.
 
+use std::collections::HashMap;
 use std::mem;
 use std::os::unix::io::RawFd;
+use std::sync::OnceLock;
 
 use huginn_core::{CollectError, Collector, HookClass, KernelRef, Observed, SourceGroup};
 use serde_json::json;
 
 use super::names;
+use crate::kmem::btf::Btf;
 
 pub struct BpfProgIdr;
 
@@ -20,6 +23,7 @@ pub struct BpfProgIdr;
 const BPF_PROG_GET_NEXT_ID: u32 = 11;
 const BPF_PROG_GET_FD_BY_ID: u32 = 13;
 const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
+const BPF_BTF_GET_FD_BY_ID: u32 = 19;
 
 /// `union bpf_attr` slices used here.  The union is 128 bytes; we use the
 /// smallest overlay that covers each command's fields, zero-padded to 128.
@@ -170,6 +174,95 @@ fn prog_get_info_into(fd: RawFd, mut info: BpfProgInfo) -> Result<BpfProgInfo, i
     }
 }
 
+// ── attach target ─────────────────────────────────────────────────────────────
+
+/// `struct bpf_btf_info`: which BTF object an id is (vmlinux or a module's).
+#[repr(C)]
+#[derive(Default)]
+struct BpfBtfInfo {
+    btf: u64,
+    btf_size: u32,
+    id: u32,
+    name: u64,
+    name_len: u32,
+    kernel_btf: u32,
+}
+
+/// The name of the kernel BTF object `obj_id`: "vmlinux" or a module's.
+fn btf_obj_name(obj_id: u32) -> Option<String> {
+    let mut attr = BpfAttrGetFd {
+        id: obj_id,
+        _pad: [0; 124],
+    };
+    let fd = bpf_syscall(
+        BPF_BTF_GET_FD_BY_ID,
+        &mut attr as *mut _ as *mut u8,
+        mem::size_of::<BpfAttrGetFd>() as u32,
+    );
+    if fd < 0 {
+        return None;
+    }
+    let mut name = [0u8; 64];
+    let mut info = BpfBtfInfo {
+        name: name.as_mut_ptr() as u64,
+        name_len: name.len() as u32,
+        ..Default::default()
+    };
+    let mut attr = BpfAttrObjInfo {
+        bpf_fd: fd as u32,
+        info_len: mem::size_of::<BpfBtfInfo>() as u32,
+        info: &mut info as *mut _ as u64,
+        _pad: [0; 112],
+    };
+    let r = bpf_syscall(
+        BPF_OBJ_GET_INFO_BY_FD,
+        &mut attr as *mut _ as *mut u8,
+        mem::size_of::<BpfAttrObjInfo>() as u32,
+    );
+    unsafe { libc::close(fd as RawFd) };
+    if r < 0 || info.kernel_btf == 0 {
+        return None;
+    }
+    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    Some(String::from_utf8_lossy(&name[..len]).into_owned()).filter(|n| !n.is_empty())
+}
+
+/// vmlinux's BTF, read once: it doesn't change while the kernel runs.
+fn vmlinux_btf() -> Option<&'static Btf> {
+    static VMLINUX: OnceLock<Option<Btf>> = OnceLock::new();
+    VMLINUX
+        .get_or_init(|| Btf::parse(&std::fs::read("/sys/kernel/btf/vmlinux").ok()?).ok())
+        .as_ref()
+}
+
+/// The kernel function a tracing or LSM program attaches to: its
+/// `attach_btf_id` named in the BTF object `attach_btf_obj_id` (vmlinux's
+/// or a module's). Module BTF is read again in each scan, as a module can
+/// be reloaded with other ids, and kept for the rest of it in `modules`.
+fn attach_func(
+    obj_id: u32,
+    btf_id: u32,
+    modules: &mut HashMap<u32, Option<Btf>>,
+) -> Option<String> {
+    if obj_id == 0 || btf_id == 0 {
+        return None;
+    }
+    let vmlinux = vmlinux_btf()?;
+    let module = modules.entry(obj_id).or_insert_with(|| {
+        let name = btf_obj_name(obj_id)?;
+        if name == "vmlinux" {
+            return None;
+        }
+        let data = std::fs::read(format!("/sys/kernel/btf/{name}")).ok()?;
+        Btf::parse_split(&data, vmlinux).ok()
+    });
+    module
+        .as_ref()
+        .unwrap_or(vmlinux)
+        .name_of(btf_id)
+        .map(str::to_string)
+}
+
 // ── Collector impl ────────────────────────────────────────────────────────────
 
 impl Collector for BpfProgIdr {
@@ -182,6 +275,7 @@ impl Collector for BpfProgIdr {
     fn collect(&self) -> Result<Vec<Observed>, CollectError> {
         let mut out = Vec::new();
         let mut id = 0u32;
+        let mut module_btf = HashMap::new();
         // run_cnt/run_time_ns only advance while stats are on, so zeros mean nothing otherwise.
         let stats_enabled = std::fs::read_to_string("/proc/sys/kernel/bpf_stats_enabled")
             .is_ok_and(|s| s.trim() == "1");
@@ -237,6 +331,9 @@ impl Collector for BpfProgIdr {
                 .collect::<Vec<_>>();
             let prog_name = String::from_utf8_lossy(&name_bytes).into_owned();
 
+            let attach_func =
+                attach_func(info.attach_btf_obj_id, info.attach_btf_id, &mut module_btf);
+
             let type_name = names::prog_type(info.prog_type)
                 .unwrap_or("unknown")
                 .to_string();
@@ -260,6 +357,8 @@ impl Collector for BpfProgIdr {
                     // Zero for a program attached to another BPF program.
                     "attach_btf_obj_id": info.attach_btf_obj_id,
                     "attach_btf_id": info.attach_btf_id,
+                    // The kernel function named by attach_btf_id, when it is one.
+                    "attach_func": attach_func,
                     "load_time": info.load_time,
                     "created_by_uid": info.created_by_uid,
                     // Zeroed by the kernel unless the caller may see kernel addresses.

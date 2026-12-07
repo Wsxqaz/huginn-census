@@ -284,6 +284,14 @@ impl Btf {
         })
     }
 
+    /// The name of type `id` (a function's, for the `attach_btf_id` of a
+    /// tracing program). None for an anonymous or unknown id.
+    pub fn name_of(&self, id: u32) -> Option<&str> {
+        self.get(id)
+            .map(|t| t.name.as_str())
+            .filter(|n| !n.is_empty())
+    }
+
     /// Number of type ids, including the base's.
     fn count(&self) -> u32 {
         self.first_id + self.types.len() as u32

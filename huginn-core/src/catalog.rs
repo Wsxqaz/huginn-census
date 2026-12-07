@@ -18,7 +18,7 @@
 //! hardcoded entries here are generated from them and kept in sync manually
 //! until a build-script codegen step is added.
 
-use crate::model::{Hook, HookClass, Owner, Verdict};
+use crate::model::{Flag, Hook, HookClass, Owner, Verdict};
 
 #[derive(Debug, Clone)]
 pub struct CatalogEntry {
@@ -106,6 +106,70 @@ pub static CATALOG: &[CatalogEntry] = &[
     },
 ];
 
+/// A BPF program the kernel loads itself, at boot or as a bpffs is mounted.
+/// No process holds one, so nothing names an owner the way an agent's
+/// executable does; it is told by everything the kernel's own copy has.
+#[derive(Debug, Clone)]
+pub struct KernelProg {
+    /// The program's name (BPF names are cut to 15 bytes)
+    pub name: &'static str,
+    /// Its type, as `prog_type_name` reports it
+    pub prog_type: &'static str,
+    /// The kernel function it attaches to (`attach_btf_id` in vmlinux's or
+    /// a module's BTF)
+    pub attach_func: &'static str,
+    pub vendor: &'static str,
+}
+
+pub static KERNEL_PROGS: &[KernelProg] = &[
+    // HID-BPF on 6.3-6.10 (drivers/hid/bpf/entrypoints): fmod_ret on the
+    // dispatcher that tail-calls the device programs. 6.11 moved HID-BPF to
+    // struct_ops and dropped it.
+    KernelProg {
+        name: "hid_tail_call",
+        prog_type: "tracing",
+        attach_func: "__hid_bpf_tail_call",
+        vendor: "Linux kernel (HID-BPF)",
+    },
+    // bpf_preload (kernel/bpf/preload/iterators): the iterators behind the
+    // maps.debug and progs.debug files of each bpffs mount. One runs only
+    // when its file is read, and hooks nothing.
+    KernelProg {
+        name: "dump_bpf_map",
+        prog_type: "tracing",
+        attach_func: "bpf_iter_bpf_map",
+        vendor: "Linux kernel (bpf_preload)",
+    },
+    KernelProg {
+        name: "dump_bpf_prog",
+        prog_type: "tracing",
+        attach_func: "bpf_iter_bpf_prog",
+        vendor: "Linux kernel (bpf_preload)",
+    },
+];
+
+/// The kernel's own program this hook is, if it is one: a BPF program
+/// no process holds whose name, type and attach function are all the
+/// kernel's. One a process holds, or one with the name only, is not.
+pub fn kernel_prog_match(hook: &Hook) -> Option<&'static KernelProg> {
+    if hook.class != HookClass::BpfProg
+        || !hook.flags.contains(&Flag::Orphan)
+        || hook.owner.as_ref().is_some_and(|o| !o.pids.is_empty())
+    {
+        return None;
+    }
+    let raw = hook
+        .observations
+        .iter()
+        .map(|o| &o.raw)
+        .find(|r| r["attach_func"].is_string())?;
+    KERNEL_PROGS.iter().find(|k| {
+        raw["name"].as_str() == Some(k.name)
+            && raw["prog_type_name"].as_str() == Some(k.prog_type)
+            && raw["attach_func"].as_str() == Some(k.attach_func)
+    })
+}
+
 // ── matching ──────────────────────────────────────────────────────────────
 
 /// Check the hook's observations and owner against every catalog entry.
@@ -177,8 +241,14 @@ pub fn lookup(exe: Option<&str>, prog_name: Option<&str>) -> Option<&'static Cat
 
 /// Apply catalog matching to a hook that already has an owner assigned.
 /// Upgrades `Explained` or `Unexplained` → `Known` on a match, and sets
-/// `owner.vendor`.
+/// `owner.vendor`. The kernel's own programs ([`KERNEL_PROGS`]) get an
+/// owner naming the kernel.
 pub fn apply_catalog(hook: &mut Hook) {
+    if let Some(k) = kernel_prog_match(hook) {
+        hook.verdict = Verdict::Known;
+        hook.owner.get_or_insert_with(Owner::default).vendor = Some(k.vendor.to_string());
+        return;
+    }
     // Clone what we need so we don't borrow hook mutably and immutably.
     let owner_snap = hook.owner.clone().unwrap_or_default();
     if let Some(entry) = catalog_match(hook, &owner_snap) {
@@ -307,6 +377,57 @@ mod tests {
             "/sbin/unknown",
             "",
         );
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+
+    fn kernel_prog(name: &str, ty: &str, func: &str) -> Hook {
+        let mut h = make_hook(HookClass::BpfProg, name, "", "");
+        h.owner = None;
+        h.flags.push(Flag::Orphan);
+        h.observations[0].raw = json!({
+            "name": name, "prog_type_name": ty, "attach_func": func,
+        });
+        h
+    }
+
+    #[test]
+    fn kernel_hid_tail_call_is_known() {
+        let mut h = kernel_prog("hid_tail_call", "tracing", "__hid_bpf_tail_call");
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Known);
+        assert_eq!(
+            h.owner.as_ref().unwrap().vendor.as_deref(),
+            Some("Linux kernel (HID-BPF)")
+        );
+        let mut it = kernel_prog("dump_bpf_prog", "tracing", "bpf_iter_bpf_prog");
+        apply_catalog(&mut it);
+        assert_eq!(it.verdict, Verdict::Known);
+    }
+
+    #[test]
+    fn impostors_of_kernel_progs_stay_unexplained() {
+        // The name on another attach function
+        let mut h = kernel_prog("hid_tail_call", "tracing", "do_sys_openat2");
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+        // Another program type
+        let mut h = kernel_prog("hid_tail_call", "kprobe", "__hid_bpf_tail_call");
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+        // No attach function resolved
+        let mut h = kernel_prog("hid_tail_call", "tracing", "");
+        h.observations[0].raw["attach_func"] = serde_json::Value::Null;
+        apply_catalog(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+        // A process holds it: what the kernel loads, nothing does
+        let mut h = kernel_prog("hid_tail_call", "tracing", "__hid_bpf_tail_call");
+        h.flags.clear();
+        h.owner = Some(Owner {
+            pids: vec![4242],
+            exe: Some("/tmp/x".into()),
+            ..Default::default()
+        });
         apply_catalog(&mut h);
         assert_eq!(h.verdict, Verdict::Unexplained);
     }
