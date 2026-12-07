@@ -372,5 +372,5 @@ PLAN.md             design notes and milestones
 
 ## License
 
-`Cargo.toml` declares Apache-2.0. The repository does not yet include a
-`LICENSE` file.
+Proprietary; all rights reserved. See `LICENSE`. The eBPF test programs
+under `tests/vm/fixtures/bpf/` are GPL-2.0-only.
