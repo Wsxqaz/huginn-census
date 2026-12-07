@@ -11,8 +11,12 @@ use std::os::unix::fs::FileExt;
 
 const PT_LOAD: u32 = 1;
 
-/// Kernel pointers on x86-64 and arm64 all have the top bits set.
-pub const KERNEL_SPACE_START: u64 = 0xffff_8000_0000_0000;
+/// The lowest kernel address: the kernel half of x86-64's address space
+/// with 5-level paging (LA57), where the direct map and so every kmalloc'd
+/// object sit at 0xff11... With 4-level paging the kernel half starts at
+/// 0xffff_8000_0000_0000 and the addresses in between aren't canonical, so
+/// no segment of /proc/kcore maps them.
+pub const KERNEL_SPACE_START: u64 = 0xff00_0000_0000_0000;
 
 #[derive(Debug, Clone, Copy)]
 struct Segment {
@@ -164,6 +168,29 @@ mod tests {
             f.extend(ph);
         }
         f
+    }
+
+    #[test]
+    fn reads_the_direct_map_under_5_level_paging() {
+        // A kmalloc'd object on an LA57 kernel (Debian 12 guest, la57 on)
+        let at = 0xff43_376f_7685_5000;
+        let path = std::env::temp_dir().join(format!("huginn-kcore-la57-{}", std::process::id()));
+        let mut data = vec![0u8; 0x1000];
+        data[0x10..0x18].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        std::fs::write(&path, &data).unwrap();
+        let k = Kcore {
+            file: File::open(&path).unwrap(),
+            segments: vec![Segment {
+                vaddr: at,
+                size: 0x1000,
+                offset: 0,
+            }],
+        };
+        let got = k.u64(at + 0x10);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(got.unwrap(), 0x1122_3344_5566_7788);
+        // Still not user space
+        assert!(k.u64(0x7fff_0000_1000).is_err());
     }
 
     #[test]

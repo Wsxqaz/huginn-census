@@ -52,8 +52,10 @@ struct Tables {
     scan: u64,
     syms: Arc<Ksyms>,
     modules: Option<Arc<modules::ModuleWalk>>,
-    /// The kernel's `bpf_kallsyms` list, walked at most once per scan
+    /// The kernel's `bpf_kallsyms` list, walked once per scan, and once more
+    /// on the first address it doesn't cover
     bpf_ksyms: Option<Arc<Vec<BpfKsym>>>,
+    bpf_ksyms_rewalked: bool,
 }
 
 impl Tables {
@@ -66,6 +68,7 @@ impl Tables {
         }
         self.modules = None;
         self.bpf_ksyms = None;
+        self.bpf_ksyms_rewalked = false;
         self.scan = scan;
     }
 }
@@ -105,6 +108,7 @@ fn open() -> Result<Kmem, String> {
             syms: Arc::new(syms),
             modules: None,
             bpf_ksyms: None,
+            bpf_ksyms_rewalked: false,
         }),
         module_btf: Mutex::new(HashMap::new()),
     })
@@ -146,8 +150,25 @@ impl Kmem {
             return k;
         }
         // Not under the lock: the walk looks up its global through syms()
-        let walk = Arc::new(self.walk_bpf_ksyms().unwrap_or_default());
+        let walk = Arc::new(settled(|| self.walk_bpf_ksyms()).unwrap_or_default());
         self.tables().bpf_ksyms.get_or_insert(walk).clone()
+    }
+
+    /// The `bpf_kallsyms` entry covering `addr`. An address the scan's walk
+    /// doesn't cover may be a trampoline rebuilt since (a program attached
+    /// to its function), so the list is walked again, once per scan.
+    pub fn bpf_ksym_at(&self, addr: u64) -> Option<BpfKsym> {
+        let find = |l: &[BpfKsym]| l.iter().find(|k| addr >= k.start && addr < k.end).cloned();
+        if let Some(k) = find(&self.bpf_ksyms()) {
+            return Some(k);
+        }
+        if std::mem::replace(&mut self.tables().bpf_ksyms_rewalked, true) {
+            return None;
+        }
+        let walk = Arc::new(settled(|| self.walk_bpf_ksyms()).unwrap_or_default());
+        let hit = find(&walk);
+        self.tables().bpf_ksyms = Some(walk);
+        hit
     }
 
     fn walk_bpf_ksyms(&self) -> Result<Vec<BpfKsym>, String> {
@@ -328,11 +349,7 @@ impl Kmem {
         // Hidden from kallsyms by BPF JIT hardening, but on the kernel's own
         // list. Both lists are the same `bpf_kallsyms`, so this is as good a
         // name as kallsyms would have given.
-        if let Some(k) = self
-            .bpf_ksyms()
-            .iter()
-            .find(|k| addr >= k.start && addr < k.end)
-        {
+        if let Some(k) = self.bpf_ksym_at(addr) {
             return CodeRef::named(
                 addr,
                 k.name.clone(),
@@ -444,6 +461,22 @@ impl CodeRef {
     }
 }
 
+/// Walks of a list the kernel changes as it runs (`bpf_kallsyms` gains and
+/// loses an entry with every BPF program loaded or freed) fail when a node
+/// changes under the read. Try again a few times before giving up.
+fn settled<T>(mut walk: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    const TRIES: usize = 5;
+    let mut last = walk();
+    for _ in 1..TRIES {
+        if last.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        last = walk();
+    }
+    last
+}
+
 /// Bounded walk of a kernel `list_head`, yielding each node address (not the
 /// containing struct). Stops with an error on a broken back link or a cycle.
 pub fn list_nodes(kcore: &Kcore, head: u64, limit: usize) -> Result<Vec<u64>, String> {
@@ -491,7 +524,30 @@ mod tests {
                 tree: None,
             })),
             bpf_ksyms: Some(Arc::new(Vec::new())),
+            bpf_ksyms_rewalked: true,
         }
+    }
+
+    #[test]
+    fn a_list_walk_that_raced_a_change_is_tried_again() {
+        let mut n = 0;
+        let r = settled(|| {
+            n += 1;
+            if n < 3 {
+                Err("changed during read?".to_string())
+            } else {
+                Ok(n)
+            }
+        });
+        assert_eq!(r, Ok(3));
+
+        let mut n = 0;
+        let r: Result<(), String> = settled(|| {
+            n += 1;
+            Err("no bpf_ksym in BTF".into())
+        });
+        assert!(r.is_err());
+        assert_eq!(n, 5, "gives up after a few tries");
     }
 
     fn names(t: &Tables, addr: u64) -> Option<String> {
@@ -514,6 +570,7 @@ mod tests {
         );
         assert_eq!(names(&t, 0xffffffffc01c2400), None);
         assert!(t.modules.is_none(), "module walk kept from an earlier scan");
+        assert!(t.bpf_ksyms.is_none() && !t.bpf_ksyms_rewalked);
         assert_eq!(t.scan, 2);
     }
 

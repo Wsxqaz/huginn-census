@@ -13,6 +13,13 @@
 //! `ftrace_caller`) and generated code (ftrace and BPF trampolines, optimized
 //! kprobes) are the kernel's own patching and are covered by other collectors.
 //!
+//! On CPUs with Indirect Target Selection (Intel, mitigated with "Aligned
+//! branch/return thunks"), the kernel rewrites an indirect `jmp`/`call *%reg`
+//! that would sit in the lower half of a cacheline into a direct one to a
+//! `jmp *%reg; int3` thunk it writes into unnamed pages in the module area.
+//! Such a thunk only continues the function's own indirect branch, so a
+//! transfer to one is not a patch.
+//!
 //! Only entries are read, and only of core text: a patch deeper in a function,
 //! or in a module's own text, is not seen. x86-64 only.
 
@@ -142,6 +149,44 @@ fn target_is_expected(t: &CodeRef) -> bool {
     }
 }
 
+/// Whether the kernel writes ITS thunks: the mitigation is on in its
+/// "Aligned branch/return thunks" mode (the other modes use retpolines).
+fn its_thunks_in_use() -> bool {
+    std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/indirect_target_selection")
+        .is_ok_and(|s| s.contains("Aligned branch"))
+}
+
+/// Bytes read for an ITS thunk check: one before the target and the longest
+/// thunk (`75 fd 41 ff eX cc`).
+const ITS_WINDOW: usize = 7;
+
+/// Whether `b` (one byte before `addr`, then the bytes at it) is an ITS
+/// thunk as the kernel's `its_allocate_thunk` writes it: `jmp *%reg; int3`,
+/// with a REX.B prefix for r8-r15, wholly in the upper half of a 64-byte
+/// cacheline. Under FineIBT-paranoid the thunk starts with `ud; jne .-3`
+/// and branches land on the `jne`.
+pub fn is_its_thunk(b: &[u8], addr: u64) -> bool {
+    let Some((&before, mut at)) = b.split_first() else {
+        return false;
+    };
+    let mut len = 0;
+    if at.starts_with(&[0x75, 0xfd]) {
+        if before != 0xd6 {
+            return false;
+        }
+        at = &at[2..];
+        len += 2;
+    }
+    if at.first() == Some(&0x41) {
+        at = &at[1..];
+        len += 1;
+    }
+    let thunk = matches!(at, [0xff, 0xe0..=0xe7, 0xcc, ..]);
+    len += 3;
+    let last = addr + len - 1;
+    thunk && addr % 64 >= 32 && last % 64 >= 32 && last / 64 == addr / 64
+}
+
 fn skipped_symbol(name: &str) -> bool {
     SKIP_NAMES.contains(&name) || SKIP_PREFIXES.iter().any(|p| name.starts_with(p))
 }
@@ -174,6 +219,13 @@ pub fn walk(k: &Kmem) -> Result<(Vec<Patched>, Vec<String>), String> {
         }
     }
 
+    let its = its_thunks_in_use();
+    // A thunk never crosses its cacheline, so neither does the read.
+    let its_thunk = |dest: u64| {
+        let mut b = [0u8; ITS_WINDOW];
+        let b = &mut b[..ITS_WINDOW.min(1 + (64 - dest % 64) as usize)];
+        its && dest % 64 >= 32 && k.kcore.read(dest - 1, b).is_ok() && is_its_thunk(b, dest)
+    };
     let mut out = Vec::new();
     let mut last = None;
     let syms = k.syms();
@@ -199,7 +251,9 @@ pub fn walk(k: &Kmem) -> Result<(Vec<Patched>, Vec<String>), String> {
                 _ => t.operand,
             };
             let target = k.resolve_code(dest);
-            if !target_is_expected(&target) {
+            // An ITS thunk continues the function's own indirect branch.
+            let its_branch = target.backing == Backing::None && its_thunk(dest);
+            if !target_is_expected(&target) && !its_branch {
                 out.push(Patched {
                     function: s.name.clone(),
                     addr: s.addr,
@@ -373,6 +427,69 @@ mod tests {
             (t[0].kind, t[0].operand),
             (Kind::JmpRipIndirect, AT + 6 + 0x10)
         );
+    }
+
+    /// Lay `thunk` out at `addr` the way `is_its_thunk` reads it.
+    fn its_at(before: u8, thunk: &[u8]) -> Vec<u8> {
+        let mut b = vec![before];
+        b.extend(thunk);
+        b.resize(ITS_WINDOW, 0xcc);
+        b
+    }
+
+    #[test]
+    fn its_thunks() {
+        // From a Fedora 44 guest on an Intel host: bpf_dispatcher_nop_func's
+        // `jmp *%rdx` became `jmp 0xffffffffc020027a`, open_related_ns's
+        // `call *%rax` `call 0xffffffffc02037e3`.
+        let page = 0xffff_ffff_c020_0000;
+        assert!(is_its_thunk(
+            &its_at(0xcc, &[0xff, 0xe2, 0xcc]),
+            page + 0x27a
+        ));
+        assert!(is_its_thunk(
+            &its_at(0xcc, &[0xff, 0xe0, 0xcc]),
+            page + 0x37e3
+        ));
+        // Through r8-r15: REX.B, 4 bytes
+        assert!(is_its_thunk(
+            &its_at(0xcc, &[0x41, 0xff, 0xe3, 0xcc]),
+            page + 0x157b
+        ));
+        // FineIBT-paranoid: ud; jne .-3; jmp *%rax; int3, entered at the jne
+        assert!(is_its_thunk(
+            &its_at(0xd6, &[0x75, 0xfd, 0xff, 0xe0, 0xcc]),
+            page + 0x21
+        ));
+        assert!(!is_its_thunk(
+            &its_at(0x90, &[0x75, 0xfd, 0xff, 0xe0, 0xcc]),
+            page + 0x21
+        ));
+
+        // Lower half of a cacheline: the kernel never puts one there.
+        assert!(!is_its_thunk(
+            &its_at(0xcc, &[0xff, 0xe2, 0xcc]),
+            page + 0x240
+        ));
+        // Running into the next cacheline.
+        assert!(!is_its_thunk(
+            &its_at(0xcc, &[0xff, 0xe2, 0xcc]),
+            page + 0x27e
+        ));
+        // jmp *%reg not followed by int3, a call through a register, other code.
+        assert!(!is_its_thunk(
+            &its_at(0xcc, &[0xff, 0xe2, 0x90]),
+            page + 0x27a
+        ));
+        assert!(!is_its_thunk(
+            &its_at(0xcc, &[0xff, 0xd2, 0xcc]),
+            page + 0x27a
+        ));
+        assert!(!is_its_thunk(
+            &its_at(0xcc, &[0x55, 0x48, 0x89, 0xe5]),
+            page + 0x27a
+        ));
+        assert!(!is_its_thunk(&[], page + 0x27a));
     }
 
     #[test]
