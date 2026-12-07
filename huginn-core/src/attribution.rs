@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
@@ -68,6 +69,46 @@ fn sha256_file(path: &str) -> Option<String> {
 }
 
 // ── package attribution ────────────────────────────────────────────────────
+
+/// Package lookups that replace huginn's own during a scan.
+///
+/// huginn asks the package manager about every loaded module and every
+/// BPF holder's executable on each scan, one `modinfo` and one or two
+/// `rpm`/`dpkg-query` processes apiece. A tool that scans every few
+/// minutes (an EDR agent) can answer from a cache instead, or from a
+/// package database huginn can't run (the host's, from a container).
+/// [`pkg_for_module`] and [`pkg_for_exe`] themselves stay uncached, for
+/// such a lookup to call.
+pub struct PackageLookup {
+    /// The package that installed the loaded kernel module of this name
+    pub module: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// The package that installed this file
+    pub path: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+}
+
+static LOOKUP: OnceLock<PackageLookup> = OnceLock::new();
+
+/// Use `lookup` for every scan's package lookups from now on. Set once per
+/// process; false if one was already set.
+pub fn set_package_lookup(lookup: PackageLookup) -> bool {
+    LOOKUP.set(lookup).is_ok()
+}
+
+/// The package of module `name`, as the scan looks it up
+fn module_package(name: &str) -> Option<String> {
+    match LOOKUP.get() {
+        Some(l) => (l.module)(name),
+        None => pkg_for_module(name),
+    }
+}
+
+/// The package of the file `path`, as the scan looks it up
+fn path_package(path: &str) -> Option<String> {
+    match LOOKUP.get() {
+        Some(l) => (l.path)(path),
+        None => pkg_for_exe(path),
+    }
+}
 
 /// Return the package that owns `path`, or None: `rpm -qf`, else
 /// `dpkg-query -S`.
@@ -183,7 +224,7 @@ pub fn build_owner(pids: &[u32]) -> Owner {
     for &pid in &unique_pids {
         if let Some(info) = exe_for_pid(pid) {
             if exe.is_none() {
-                package = pkg_for_exe(&info.path);
+                package = path_package(&info.path);
                 exe_sha256 = info.sha256.clone();
                 exe = Some(info.path.clone());
             }
@@ -272,7 +313,7 @@ fn attribute_module(hook: &mut Hook) {
         hook.flags.push(Flag::UnsignedModule);
     }
 
-    let package = pkg_for_module(&mod_name);
+    let package = module_package(&mod_name);
     let owner = Owner {
         pids: Vec::new(),
         exe: None,
@@ -347,7 +388,7 @@ fn attribute_code_modules(hook: &mut Hook) -> bool {
     if modules.is_empty() {
         return false;
     }
-    let packages: Vec<Option<String>> = modules.iter().map(|m| pkg_for_module(m)).collect();
+    let packages: Vec<Option<String>> = modules.iter().map(|m| module_package(m)).collect();
     let owner = Owner {
         pids: Vec::new(),
         exe: None,
@@ -389,6 +430,36 @@ fn pkg_verdict(owner: &Owner) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scan_asks_the_package_lookup_it_was_given() {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        // Other tests in this process get huginn's own lookups through it
+        set_package_lookup(PackageLookup {
+            module: Box::new(move |name| {
+                seen.lock().unwrap().push(name.to_string());
+                if name == "lookup_test_mod" { Some("linux-modules-test".into()) } else { pkg_for_module(name) }
+            }),
+            path: Box::new(pkg_for_exe),
+        });
+        assert!(!set_package_lookup(PackageLookup { module: Box::new(|_| None), path: Box::new(|_| None) }), "set once");
+        let mut hook = Hook {
+            id: "h0".into(),
+            class: HookClass::KernelModule,
+            kernel_ref: KernelRef::Module("lookup_test_mod".into()),
+            attach_point: None,
+            observations: vec![],
+            owner: None,
+            props: Default::default(),
+            verdict: Verdict::Unexplained,
+            flags: vec![],
+        };
+        attribute_hook(&mut hook);
+        assert_eq!(hook.owner.and_then(|o| o.package).as_deref(), Some("linux-modules-test"));
+        assert_eq!(hook.verdict, Verdict::Explained);
+        assert!(asked.lock().unwrap().iter().any(|n| n == "lookup_test_mod"));
+    }
 
     #[test]
     fn usr_alias_maps_both_ways() {
