@@ -238,29 +238,37 @@ fn vmlinux_btf() -> Option<&'static Btf> {
 /// The kernel function a tracing or LSM program attaches to: its
 /// `attach_btf_id` named in the BTF object `attach_btf_obj_id` (vmlinux's
 /// or a module's). Module BTF is read again in each scan, as a module can
-/// be reloaded with other ids, and kept for the rest of it in `modules`.
-fn attach_func(
-    obj_id: u32,
-    btf_id: u32,
-    modules: &mut HashMap<u32, Option<Btf>>,
-) -> Option<String> {
+/// be reloaded with other ids, and kept for the rest of it in `objs`. None
+/// when the object can't be told or read.
+fn attach_func(obj_id: u32, btf_id: u32, objs: &mut HashMap<u32, BtfObj>) -> Option<String> {
     if obj_id == 0 || btf_id == 0 {
         return None;
     }
     let vmlinux = vmlinux_btf()?;
-    let module = modules.entry(obj_id).or_insert_with(|| {
-        let name = btf_obj_name(obj_id)?;
-        if name == "vmlinux" {
-            return None;
-        }
-        let data = std::fs::read(format!("/sys/kernel/btf/{name}")).ok()?;
-        Btf::parse_split(&data, vmlinux).ok()
-    });
-    module
-        .as_ref()
-        .unwrap_or(vmlinux)
-        .name_of(btf_id)
-        .map(str::to_string)
+    let obj = objs
+        .entry(obj_id)
+        .or_insert_with(|| match btf_obj_name(obj_id).as_deref() {
+            Some("vmlinux") => BtfObj::Vmlinux,
+            Some(name) => std::fs::read(format!("/sys/kernel/btf/{name}"))
+                .ok()
+                .and_then(|data| Btf::parse_split(&data, vmlinux).ok())
+                .map_or(BtfObj::Unreadable, BtfObj::Module),
+            None => BtfObj::Unreadable,
+        });
+    let btf = match obj {
+        BtfObj::Vmlinux => vmlinux,
+        BtfObj::Module(btf) => btf,
+        // vmlinux's name for a module's id would be another function's
+        BtfObj::Unreadable => return None,
+    };
+    btf.name_of(btf_id).map(str::to_string)
+}
+
+/// A kernel BTF object as [`attach_func`] read it
+enum BtfObj {
+    Vmlinux,
+    Module(Btf),
+    Unreadable,
 }
 
 // ── Collector impl ────────────────────────────────────────────────────────────

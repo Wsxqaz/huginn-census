@@ -45,5 +45,7 @@ Some BPF programs are loaded by the kernel itself, and no process holds them
 `dump_bpf_prog` iterators). They have no executable or package to match, so
 they are listed in `KERNEL_PROGS` in `huginn-core/src/catalog.rs` instead, by
 name, program type and the kernel function they attach to (resolved from
-`attach_btf_id` in the kernel's BTF). All three must match, and no process
-may hold the program.
+`attach_btf_id` in the kernel's BTF). All three must match, no process
+may hold the program, and it must be the only program in the scan that
+matches: the kernel loads one of each, so with a copy beside it neither is
+known.

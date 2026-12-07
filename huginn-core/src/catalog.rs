@@ -18,6 +18,8 @@
 //! hardcoded entries here are generated from them and kept in sync manually
 //! until a build-script codegen step is added.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::model::{Flag, Hook, HookClass, Owner, Verdict};
 
 #[derive(Debug, Clone)]
@@ -148,26 +150,60 @@ pub static KERNEL_PROGS: &[KernelProg] = &[
     },
 ];
 
+/// The [`KERNEL_PROGS`] entry a program's observation is: its name, type
+/// and attach function are all the entry's. None for one without an
+/// attach function.
+fn kernel_prog_of(raw: &serde_json::Value) -> Option<&'static KernelProg> {
+    let func = raw["attach_func"].as_str()?;
+    KERNEL_PROGS.iter().find(|k| {
+        raw["name"].as_str() == Some(k.name)
+            && raw["prog_type_name"].as_str() == Some(k.prog_type)
+            && func == k.attach_func
+    })
+}
+
+/// How many loaded programs (distinct prog ids, held or not) are each of
+/// [`KERNEL_PROGS`] in one scan. The kernel loads one of each, so a second
+/// is a copy. Programs with the same instructions share a tag, so an exact
+/// copy is in the same hook as the kernel's, and programs are counted, not
+/// hooks.
+pub fn kernel_prog_counts<'a>(
+    hooks: impl IntoIterator<Item = &'a Hook>,
+) -> HashMap<&'static str, usize> {
+    let mut ids: HashMap<&'static str, HashSet<u64>> = HashMap::new();
+    for hook in hooks.into_iter().filter(|h| h.class == HookClass::BpfProg) {
+        for raw in hook.observations.iter().map(|o| &o.raw) {
+            if let (Some(k), Some(id)) = (kernel_prog_of(raw), raw["id"].as_u64()) {
+                ids.entry(k.name).or_default().insert(id);
+            }
+        }
+    }
+    ids.into_iter()
+        .map(|(name, ids)| (name, ids.len()))
+        .collect()
+}
+
 /// The kernel's own program this hook is, if it is one: a BPF program
 /// no process holds whose name, type and attach function are all the
-/// kernel's. One a process holds, or one with the name only, is not.
-pub fn kernel_prog_match(hook: &Hook) -> Option<&'static KernelProg> {
+/// kernel's, and the only program in the scan that is (`counts`, from
+/// [`kernel_prog_counts`]). One a process holds, one with the name only,
+/// or one of two or more matching programs (the kernel's and a copy, which
+/// can't be told apart) is not.
+pub fn kernel_prog_match(
+    hook: &Hook,
+    counts: &HashMap<&'static str, usize>,
+) -> Option<&'static KernelProg> {
     if hook.class != HookClass::BpfProg
         || !hook.flags.contains(&Flag::Orphan)
         || hook.owner.as_ref().is_some_and(|o| !o.pids.is_empty())
     {
         return None;
     }
-    let raw = hook
+    let k = hook
         .observations
         .iter()
-        .map(|o| &o.raw)
-        .find(|r| r["attach_func"].is_string())?;
-    KERNEL_PROGS.iter().find(|k| {
-        raw["name"].as_str() == Some(k.name)
-            && raw["prog_type_name"].as_str() == Some(k.prog_type)
-            && raw["attach_func"].as_str() == Some(k.attach_func)
-    })
+        .find_map(|o| kernel_prog_of(&o.raw))?;
+    (counts.get(k.name) == Some(&1)).then_some(k)
 }
 
 // ── matching ──────────────────────────────────────────────────────────────
@@ -242,9 +278,10 @@ pub fn lookup(exe: Option<&str>, prog_name: Option<&str>) -> Option<&'static Cat
 /// Apply catalog matching to a hook that already has an owner assigned.
 /// Upgrades `Explained` or `Unexplained` → `Known` on a match, and sets
 /// `owner.vendor`. The kernel's own programs ([`KERNEL_PROGS`]) get an
-/// owner naming the kernel.
-pub fn apply_catalog(hook: &mut Hook) {
-    if let Some(k) = kernel_prog_match(hook) {
+/// owner naming the kernel; `kernel_progs` is [`kernel_prog_counts`] over
+/// the whole scan.
+pub fn apply_catalog(hook: &mut Hook, kernel_progs: &HashMap<&'static str, usize>) {
+    if let Some(k) = kernel_prog_match(hook, kernel_progs) {
         hook.verdict = Verdict::Known;
         hook.owner.get_or_insert_with(Owner::default).vendor = Some(k.vendor.to_string());
         return;
@@ -265,6 +302,12 @@ mod tests {
     use crate::model::{HookClass, KernelRef, Observation, SourceGroup};
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    /// Catalog matching for a hook that is the only one in its scan
+    fn apply_alone(hook: &mut Hook) {
+        let counts = kernel_prog_counts([&*hook]);
+        apply_catalog(hook, &counts);
+    }
 
     fn make_hook(class: HookClass, name: &str, exe: &str, pkg: &str) -> Hook {
         Hook {
@@ -301,7 +344,7 @@ mod tests {
     #[test]
     fn falco_matched_by_prog_name() {
         let mut h = make_hook(HookClass::BpfProg, "falco_mmap", "", "");
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Known);
         assert_eq!(
             h.owner.as_ref().unwrap().vendor.as_deref(),
@@ -317,7 +360,7 @@ mod tests {
             "/usr/local/bin/tetragon",
             "",
         );
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Known);
     }
 
@@ -325,7 +368,7 @@ mod tests {
     fn systemd_matched_by_package() {
         let mut h = make_hook(HookClass::BpfProg, "cgroup_sock", "", "systemd-resolved");
         // "systemd-resolved" starts with "systemd" prefix → match
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Known);
     }
 
@@ -337,7 +380,7 @@ mod tests {
             "/usr/local/bin/heimdall-agent",
             "",
         );
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Known);
         assert_eq!(h.owner.as_ref().unwrap().vendor.as_deref(), Some("erhlabs"));
     }
@@ -346,7 +389,7 @@ mod tests {
     fn heimdall_prog_name_alone_is_not_enough() {
         // Its program names are generic; without the agent as owner, no match
         let mut h = make_hook(HookClass::BpfProg, "socket_connect", "/sbin/unknown", "");
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Unexplained);
     }
 
@@ -377,7 +420,7 @@ mod tests {
             "/sbin/unknown",
             "",
         );
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Unexplained);
     }
 
@@ -386,7 +429,7 @@ mod tests {
         h.owner = None;
         h.flags.push(Flag::Orphan);
         h.observations[0].raw = json!({
-            "name": name, "prog_type_name": ty, "attach_func": func,
+            "id": 2, "name": name, "prog_type_name": ty, "attach_func": func,
         });
         h
     }
@@ -394,14 +437,14 @@ mod tests {
     #[test]
     fn kernel_hid_tail_call_is_known() {
         let mut h = kernel_prog("hid_tail_call", "tracing", "__hid_bpf_tail_call");
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Known);
         assert_eq!(
             h.owner.as_ref().unwrap().vendor.as_deref(),
             Some("Linux kernel (HID-BPF)")
         );
         let mut it = kernel_prog("dump_bpf_prog", "tracing", "bpf_iter_bpf_prog");
-        apply_catalog(&mut it);
+        apply_alone(&mut it);
         assert_eq!(it.verdict, Verdict::Known);
     }
 
@@ -409,16 +452,16 @@ mod tests {
     fn impostors_of_kernel_progs_stay_unexplained() {
         // The name on another attach function
         let mut h = kernel_prog("hid_tail_call", "tracing", "do_sys_openat2");
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Unexplained);
         // Another program type
         let mut h = kernel_prog("hid_tail_call", "kprobe", "__hid_bpf_tail_call");
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Unexplained);
         // No attach function resolved
         let mut h = kernel_prog("hid_tail_call", "tracing", "");
         h.observations[0].raw["attach_func"] = serde_json::Value::Null;
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Unexplained);
         // A process holds it: what the kernel loads, nothing does
         let mut h = kernel_prog("hid_tail_call", "tracing", "__hid_bpf_tail_call");
@@ -428,7 +471,28 @@ mod tests {
             exe: Some("/tmp/x".into()),
             ..Default::default()
         });
-        apply_catalog(&mut h);
+        apply_alone(&mut h);
         assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+
+    #[test]
+    fn a_copy_beside_the_kernels_program_leaves_both_unexplained() {
+        let mut real = kernel_prog("hid_tail_call", "tracing", "__hid_bpf_tail_call");
+        let mut copy = kernel_prog("hid_tail_call", "tracing", "__hid_bpf_tail_call");
+        copy.observations[0].raw["id"] = json!(977);
+        let counts = kernel_prog_counts([&real, &copy]);
+        apply_catalog(&mut real, &counts);
+        apply_catalog(&mut copy, &counts);
+        assert_eq!(real.verdict, Verdict::Unexplained);
+        assert_eq!(copy.verdict, Verdict::Unexplained);
+
+        // An exact copy has the same tag, so it is in the kernel's hook
+        let mut merged = kernel_prog("hid_tail_call", "tracing", "__hid_bpf_tail_call");
+        let mut second = merged.observations[0].clone();
+        second.raw["id"] = json!(977);
+        merged.observations.push(second);
+        let counts = kernel_prog_counts([&merged]);
+        apply_catalog(&mut merged, &counts);
+        assert_eq!(merged.verdict, Verdict::Unexplained);
     }
 }
