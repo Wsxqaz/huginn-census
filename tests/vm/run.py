@@ -68,6 +68,7 @@ CORE_COLLECTORS = [
     "sys_module",
     "kmem_module_list",
     "kmem_mod_tree",
+    "kmem_socket_filters",
     "kmem_ftrace_ops",
     "kmem_nf_hooks",
     "kmem_kprobes",
