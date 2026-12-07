@@ -4,6 +4,7 @@ description = "Data model, cross-source join and verdicts for the huginn kernel 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
