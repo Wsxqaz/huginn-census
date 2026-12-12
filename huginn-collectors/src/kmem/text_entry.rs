@@ -20,8 +20,17 @@
 //! Such a thunk only continues the function's own indirect branch, so a
 //! transfer to one is not a patch.
 //!
+//! Before 5.9 kallsyms has no symbol for ftrace's dynamic trampolines (the
+//! `ftrace_trampoline` entries under `[__builtin__ftrace]` came then), so on
+//! such a kernel (RHEL 8's 4.18) the call ftrace patches into a function with
+//! one ops on it goes to unnamed memory. A target that is the `trampoline` of
+//! a registered `ftrace_ops` whose filter holds this function is that call:
+//! ftrace's own code, whose callback `kmem_ftrace_ops` checks.
+//!
 //! Only entries are read, and only of core text: a patch deeper in a function,
 //! or in a module's own text, is not seen. x86-64 only.
+
+use std::collections::HashMap;
 
 use huginn_core::{CollectError, Collector, HookClass, KernelRef, Observed, SourceGroup};
 use serde_json::json;
@@ -149,6 +158,31 @@ fn target_is_expected(t: &CodeRef) -> bool {
     }
 }
 
+/// Each registered ftrace_ops' trampoline and the function sites its filter
+/// patches. Empty if the ops list can't be read: targets are then judged
+/// as before.
+fn ftrace_trampolines(k: &Kmem) -> HashMap<u64, Vec<u64>> {
+    let mut out: HashMap<u64, Vec<u64>> = HashMap::new();
+    let Ok((ops, _)) = super::ftrace::walk(k) else {
+        return out;
+    };
+    for o in ops {
+        let (Some(tramp), Some(filter)) = (o.trampoline, o.filter) else {
+            continue;
+        };
+        out.entry(tramp.addr).or_default().extend(filter.iter().map(|e| e.ip.addr));
+    }
+    out
+}
+
+/// Whether `dest` is the trampoline of an ftrace_ops that patches the
+/// function at `func` (its `__fentry__` site is within the entry read)
+pub fn is_ftrace_trampoline(tramps: &HashMap<u64, Vec<u64>>, dest: u64, func: u64) -> bool {
+    tramps
+        .get(&dest)
+        .is_some_and(|ips| ips.iter().any(|&ip| ip >= func && ip < func + WINDOW as u64))
+}
+
 /// Whether the kernel writes ITS thunks: the mitigation is on in its
 /// "Aligned branch/return thunks" mode (the other modes use retpolines).
 fn its_thunks_in_use() -> bool {
@@ -226,6 +260,7 @@ pub fn walk(k: &Kmem) -> Result<(Vec<Patched>, Vec<String>), String> {
         let b = &mut b[..ITS_WINDOW.min(1 + (64 - dest % 64) as usize)];
         its && dest % 64 >= 32 && k.kcore.read(dest - 1, b).is_ok() && is_its_thunk(b, dest)
     };
+    let tramps = ftrace_trampolines(k);
     let mut out = Vec::new();
     let mut last = None;
     let syms = k.syms();
@@ -253,7 +288,10 @@ pub fn walk(k: &Kmem) -> Result<(Vec<Patched>, Vec<String>), String> {
             let target = k.resolve_code(dest);
             // An ITS thunk continues the function's own indirect branch.
             let its_branch = target.backing == Backing::None && its_thunk(dest);
-            if !target_is_expected(&target) && !its_branch {
+            // ftrace's call into an unnamed dynamic trampoline (before 5.9)
+            let ftrace_call = target.backing == Backing::None
+                && is_ftrace_trampoline(&tramps, dest, s.addr);
+            if !target_is_expected(&target) && !its_branch && !ftrace_call {
                 out.push(Patched {
                     function: s.name.clone(),
                     addr: s.addr,
@@ -435,6 +473,17 @@ mod tests {
         b.extend(thunk);
         b.resize(ITS_WINDOW, 0xcc);
         b
+    }
+
+    #[test]
+    fn ftrace_trampoline_only_for_the_functions_its_ops_patches() {
+        let tramps = HashMap::from([(0xffff_ffff_c08d_a000, vec![0xffff_ffff_8140_0004])]);
+        // security_bprm_check at ..400000, fentry after endbr64
+        assert!(is_ftrace_trampoline(&tramps, 0xffff_ffff_c08d_a000, 0xffff_ffff_8140_0000));
+        // the same trampoline called from a function the ops doesn't patch
+        assert!(!is_ftrace_trampoline(&tramps, 0xffff_ffff_c08d_a000, 0xffff_ffff_8150_0000));
+        // another unnamed target from the patched function
+        assert!(!is_ftrace_trampoline(&tramps, 0xffff_ffff_c099_0000, 0xffff_ffff_8140_0000));
     }
 
     #[test]
