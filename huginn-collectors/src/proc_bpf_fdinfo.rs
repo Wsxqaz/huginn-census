@@ -1,7 +1,8 @@
-//! BPF program fd scan via /proc/*/fd + /proc/*/fdinfo (source group C: per-process fd tables).
+//! BPF program and link fd scan via /proc/*/fd + /proc/*/fdinfo (source group C: per-process fd tables).
 //!
 //! Finds every open BPF program fd by checking symlinks in /proc/<pid>/fd/:
-//! BPF prog fds resolve to `anon_inode:bpf-prog`.  For each one, reads
+//! BPF prog fds resolve to `anon_inode:bpf-prog`, link fds to
+//! `anon_inode:bpf_link`.  For each one, reads
 //! /proc/<pid>/fdinfo/<fd> to get prog_id, prog_tag, run statistics.
 //!
 //! The prog_tag is the same key used by BpfProgIdr (group A), so observations
@@ -58,9 +59,11 @@ impl Collector for ProcBpfFdinfo {
                     Ok(t) => t,
                     Err(_) => continue,
                 };
-                if target.to_str() != Some("anon_inode:bpf-prog") {
-                    continue;
-                }
+                let is_link = match target.to_str() {
+                    Some("anon_inode:bpf-prog") => false,
+                    Some("anon_inode:bpf_link") => true,
+                    _ => continue,
+                };
 
                 let fd_name = fd_entry.file_name();
                 let fd_str = fd_name.to_string_lossy();
@@ -75,7 +78,9 @@ impl Collector for ProcBpfFdinfo {
                     Err(_) => continue,
                 };
 
-                if let Some(obs) = parse_bpf_fdinfo(pid, fd, &text) {
+                if is_link {
+                    out.extend(parse_link_fdinfo(pid, fd, &text));
+                } else if let Some(obs) = parse_bpf_fdinfo(pid, fd, &text) {
                     out.push(obs);
                 }
             }
@@ -135,6 +140,54 @@ pub(crate) fn parse_bpf_fdinfo(pid: u32, fd: u32, text: &str) -> Option<Observed
     })
 }
 
+/// Parse one BPF link fdinfo block: the link, held by the process, and
+/// its program, which the link keeps loaded, so a tool that closed its
+/// program fd after attaching (bpftrace, libbpf skeletons) still owns it.
+///
+/// Fields (kernel/bpf/syscall.c `bpf_link_show_fdinfo`):
+/// ```text
+/// link_type:      tracing
+/// link_id:        4
+/// prog_tag:       deadbeef00112233
+/// prog_id:        42
+/// ```
+pub(crate) fn parse_link_fdinfo(pid: u32, fd: u32, text: &str) -> Vec<Observed> {
+    let Some(link_id) = kv_str(text, "link_id:").and_then(|s| s.parse::<u32>().ok()) else {
+        return Vec::new();
+    };
+    let link_type = kv_str(text, "link_type:").unwrap_or("unknown");
+    let prog_id: Option<u32> = kv_str(text, "prog_id:").and_then(|s| s.parse().ok());
+    let prog_tag = kv_str(text, "prog_tag:");
+    let mut out = vec![Observed {
+        class: HookClass::BpfLink,
+        kernel_ref: KernelRef::BpfLinkId(link_id),
+        attach_point: None,
+        raw: json!({
+            "pid":       pid,
+            "fd":        fd,
+            "link_id":   link_id,
+            "link_type": link_type,
+            "prog_id":   prog_id,
+            "prog_tag":  prog_tag,
+        }),
+    }];
+    if let Some(tag) = prog_tag {
+        out.push(Observed {
+            class: HookClass::BpfProg,
+            kernel_ref: KernelRef::BpfProgTag(tag.to_string()),
+            attach_point: None,
+            raw: json!({
+                "pid":      pid,
+                "fd":       fd,
+                "via_link": link_id,
+                "prog_id":  prog_id,
+                "prog_tag": tag,
+            }),
+        });
+    }
+    out
+}
+
 /// Extract the value of `key\t<value>` from an fdinfo block.
 fn kv_str<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     for line in text.lines() {
@@ -173,6 +226,20 @@ verified_insns:\t1024
         assert_eq!(obs.raw["prog_id"], 42u64);
         assert_eq!(obs.raw["run_cnt"], 1234u64);
         assert_eq!(obs.raw["prog_type"], 29u64);
+    }
+
+    #[test]
+    fn link_fds_give_the_link_and_its_program() {
+        let text = "pos:\t0\nflags:\t02000002\nmnt_id:\t15\nino:\t1063\nlink_type:\ttracing\nlink_id:\t4\nprog_tag:\tdeadbeef00112233\nprog_id:\t42\nattach_type:\t24\n";
+        let obs = parse_link_fdinfo(77, 5, text);
+        assert_eq!(obs.len(), 2);
+        assert_eq!(obs[0].class, HookClass::BpfLink);
+        assert_eq!(obs[0].kernel_ref, KernelRef::BpfLinkId(4));
+        assert_eq!(obs[0].raw["pid"], 77u64);
+        assert_eq!(obs[0].raw["link_type"], "tracing");
+        assert_eq!(obs[1].kernel_ref, KernelRef::BpfProgTag("deadbeef00112233".into()));
+        assert_eq!(obs[1].raw["via_link"], 4u64);
+        assert!(parse_link_fdinfo(1, 1, "pos:\t0\n").is_empty());
     }
 
     #[test]

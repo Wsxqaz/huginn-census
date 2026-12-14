@@ -1,12 +1,14 @@
 {
   "hooks": [
     {
-      "desc": "pinned socket filter is orphaned and not firing",
+      "desc": "pinned socket filter is held by its pin, not orphaned, and not firing",
       "match": {"class": "bpf_prog", "raw": {"name": "hgn_sockf"}},
       "expect": {
-        "groups_include": ["A", "B"],
-        "groups_exclude": ["C"],
-        "flags_include": ["orphan", "not_firing"],
+        "groups_include": ["A", "B", "C"],
+        "sources_include": ["bpffs_pins"],
+        "observations_include": [{"pin": "/sys/fs/bpf/hgn_pinned"}],
+        "flags_include": ["not_firing"],
+        "flags_exclude": ["orphan"],
         "verdict_in": ["unexplained"]
       }
     }

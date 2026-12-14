@@ -1039,32 +1039,84 @@ fn check_kprobe_table(hook: &mut Hook, meta: &ScanMeta) {
     }
 }
 
+/// What each group C source shows a BPF program or link through, for the
+/// visibility check's message.
+const BPF_HOLDERS: &[(&str, &str)] = &[
+    ("proc_bpf_fdinfo", "a process fd"),
+    ("proc_perf_events", "a perf event"),
+    ("bpf_cgroup_attach", "a cgroup attachment"),
+    ("bpffs_pins", "a bpffs pin"),
+];
+
 fn check_bpf_visibility(hook: &mut Hook, meta: &ScanMeta) {
+    // A program a cgroup lists by id that the kernel can't find by that id
+    // (`bpf_cgroup_attach`, asked twice): attached, but out of the IDR.
+    if let KernelRef::Other(r) = &hook.kernel_ref {
+        if r.starts_with("bpf_prog_id:") {
+            let lost: Vec<String> = hook
+                .observations
+                .iter()
+                .filter(|o| o.raw["id_lookup"] == "ENOENT")
+                .filter_map(|o| {
+                    Some(format!(
+                        "{} {}",
+                        o.raw["attach_type_name"].as_str()?,
+                        o.raw["cgroup"].as_str()?
+                    ))
+                })
+                .collect();
+            if !lost.is_empty() {
+                let id = &r["bpf_prog_id:".len()..];
+                mark_inconsistent(
+                    hook,
+                    format!(
+                        "attached to {} as program {id}, but the bpf prog IDR has no program {id}",
+                        lost.join(", ")
+                    ),
+                );
+            }
+            return;
+        }
+    }
+
     let groups: HashSet<SourceGroup> = hook.observations.iter().map(|o| o.group).collect();
 
     let has_a = groups.contains(&SourceGroup::A);
     let has_b = groups.contains(&SourceGroup::B);
-    let has_c = groups.contains(&SourceGroup::C);
 
     // Group B ran and produced at least one result (JIT on, kallsyms readable).
     let b_has_data = meta.groups_with_obs.contains(&SourceGroup::B);
 
-    // B-not-A / C-not-A: in kallsyms, or held by a process fd, but not in the
-    // IDR the kernel enumerates. The IDR walk is authoritative, so a prog it
-    // misses that these sources still show was hidden from it.
-    if !has_a && (has_b || has_c) && meta.ran_groups.contains(&SourceGroup::A) {
+    // B-not-A / C-not-A: in kallsyms, or held by a process, a cgroup or a
+    // pin, but not in the IDR the kernel enumerates. The IDR walk is
+    // authoritative, so an object it misses that these sources still show
+    // was hidden from it.
+    // The link IDR has its own walk, which kernels before 5.8 don't have.
+    let idr_ran = meta.ran_groups.contains(&SourceGroup::A)
+        && (hook.class != HookClass::BpfLink || meta.ran_sources.contains("bpf_link_idr"));
+    if !has_a && idr_ran {
         let mut seen = Vec::new();
         if has_b {
             seen.push("kallsyms");
         }
-        if has_c {
-            seen.push("a process fd");
+        for o in hook.observations.iter().filter(|o| o.group == SourceGroup::C) {
+            let what = BPF_HOLDERS
+                .iter()
+                .find(|(source, _)| *source == o.source)
+                .map_or(o.source.as_str(), |(_, what)| what);
+            if !seen.contains(&what) {
+                seen.push(what);
+            }
         }
-        mark_inconsistent(
-            hook,
-            format!("in {} but not the bpf prog IDR", seen.join(" and ")),
-        );
-        return;
+        if !seen.is_empty() {
+            let idr = if hook.class == HookClass::BpfLink {
+                "bpf link IDR"
+            } else {
+                "bpf prog IDR"
+            };
+            mark_inconsistent(hook, format!("in {} but not the {idr}", seen.join(" and ")));
+            return;
+        }
     }
 
     // A-not-B: visible in IDR but absent from kallsyms when JIT is known to be on.
@@ -1939,6 +1991,58 @@ mod tests {
             &meta(&[SourceGroup::A, SourceGroup::B], &[SourceGroup::B]),
         );
         assert_eq!(h.verdict, Verdict::Inconsistent);
+    }
+
+    fn held(source: &str, raw: serde_json::Value) -> Observation {
+        Observation { source: source.into(), group: SourceGroup::C, raw }
+    }
+
+    #[test]
+    fn c_not_a_names_every_holder() {
+        let mut h = hook_with_groups(&[]);
+        h.observations = vec![
+            held("bpffs_pins", json!({"pin": "/sys/fs/bpf/x"})),
+            held("bpf_cgroup_attach", json!({"cgroup": "/"})),
+            held("bpf_cgroup_attach", json!({"cgroup": "/a"})),
+        ];
+        check_hook(&mut h, &meta(&[SourceGroup::A, SourceGroup::C], &[SourceGroup::C]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.props["inconsistency"],
+            "in a bpffs pin and a cgroup attachment but not the bpf prog IDR"
+        );
+    }
+
+    #[test]
+    fn links_are_checked_against_the_link_idr_when_it_ran() {
+        let mut link = hook_with_groups(&[]);
+        link.class = HookClass::BpfLink;
+        link.kernel_ref = KernelRef::BpfLinkId(4);
+        link.observations = vec![held("proc_bpf_fdinfo", json!({"pid": 9, "link_id": 4}))];
+        let mut m = meta(&[SourceGroup::A, SourceGroup::C], &[SourceGroup::C]);
+        let mut old_kernel = link.clone();
+        check_hook(&mut old_kernel, &m);
+        assert_ne!(old_kernel.verdict, Verdict::Inconsistent, "no link IDR walk, nothing to miss");
+        m.ran_sources.insert("bpf_link_idr".into());
+        check_hook(&mut link, &m);
+        assert_eq!(link.verdict, Verdict::Inconsistent);
+        assert_eq!(link.props["inconsistency"], "in a process fd but not the bpf link IDR");
+    }
+
+    #[test]
+    fn a_cgroup_program_missing_from_the_idr_is_inconsistent() {
+        let mut h = hook_with_groups(&[]);
+        h.kernel_ref = KernelRef::Other("bpf_prog_id:77".into());
+        h.observations = vec![held(
+            "bpf_cgroup_attach",
+            json!({"prog_id": 77, "cgroup": "/hgn", "attach_type_name": "cgroup_inet_egress", "id_lookup": "ENOENT"}),
+        )];
+        check_hook(&mut h, &meta(&[SourceGroup::A, SourceGroup::C], &[SourceGroup::C]));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            h.props["inconsistency"],
+            "attached to cgroup_inet_egress /hgn as program 77, but the bpf prog IDR has no program 77"
+        );
     }
 
     #[test]
