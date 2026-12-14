@@ -61,10 +61,23 @@ warning: kprobes/enabled=0: registered hooks are not patched in and do not run
 - `kprobes/enabled=0` (`/sys/kernel/debug/kprobes/enabled`) disarms every
   kprobe, though `kprobes/list` still lists it.
 
-A scan taken with either off is blinded, not clean. The JSON report carries
+A third case leaves hooks attached and patched in, yet never called. A kernel
+can have the BPF LSM built in without `bpf` in its `lsm=` list, as stock
+Ubuntu does. BPF LSM programs then load and attach, and their trampolines are
+patched in, but `security_<hook>()` only calls LSMs that registered at boot,
+so nothing calls them. `huginn scan` reads the active LSMs from
+`/sys/kernel/security/lsm` and warns:
+
+```text
+warning: the BPF LSM is not active (lsm=lockdown,capability,landlock,yama,apparmor): 2 BPF LSM link(s) are attached but the kernel never calls them
+```
+
+A scan taken with either switch off is blinded, not clean. The JSON report carries
 both as `host.ftrace_enabled` and `host.kprobes_enabled` (`null` if
-unreadable), SARIF lists them as warning notifications on the invocation, and
-each hook they leave unpatched is flagged `Unpatched`.
+unreadable) and the LSM list as `host.active_lsms`. SARIF lists the warnings
+as notifications on the invocation. Each hook a switch leaves unpatched is
+flagged `Unpatched`, and each BPF LSM link and program nothing calls is
+flagged `Unreachable`.
 
 ## Usage
 
@@ -152,6 +165,14 @@ a hook whose site it doesn't list is flagged `Unpatched`:
   program) are patched without ftrace and are not checked.
 - a `[FTRACE]` kprobe, neither disabled nor gone, on a function
   `enabled_functions` doesn't list.
+
+**Reachable LSM programs.** A BPF LSM link (`lsm_mac`, `lsm_cgroup`) and
+the program it attaches are flagged `Unreachable` when
+`/sys/kernel/security/lsm` doesn't list `bpf`, or when `kmem_lsm` finds no bpf
+entry for the program's hook in the kernel's LSM hook tables, or finds that
+entry's static key off. The two views of whether the BPF LSM registered are
+also compared: `lsm:bpf` slots in kernel memory while
+`/sys/kernel/security/lsm` doesn't list `bpf` make `lsm:bpf` `Inconsistent`.
 
 With `ftrace_enabled=0` every such link and kprobe is `Unpatched`, and an
 enabled `ftrace_ops` that `enabled_functions` doesn't list is `Unpatched`
@@ -281,6 +302,9 @@ Flags add detail:
   so it doesn't run. The detail names the switch that is off
   (`ftrace_enabled=0`, `kprobes/enabled=0`) or the site `enabled_functions`
   doesn't list.
+- `Unreachable`: the hook is registered and patched in, but the kernel never
+  calls it: a BPF LSM program while the BPF LSM isn't active, or while the
+  LSM hook tables hold no callable bpf entry for its hook.
 
 ## Building
 
@@ -302,7 +326,8 @@ tests/vm/run.py       # end-to-end tests in disposable VMs
 ```
 
 The VM suite boots clean Debian 12 (kernel 6.1) and Fedora 44 (6.19) cloud
-images under qemu/KVM without root. In each one it creates known hooks (pinned
+images, and Ubuntu 24.04 (6.8, BPF LSM built in but not active) for the
+scenarios it lists, under qemu/KVM without root. In each one it creates known hooks (pinned
 and process-held BPF programs, an fentry program, a kprobe, nft chains, an
 out-of-tree module that hooks functions through ftrace and kprobes and adds a
 netfilter hook, visible or unlinked from the module list, and a livepatch,
@@ -364,7 +389,8 @@ PLAN.md             design notes and milestones
   `PERF_RECORD_BPF_EVENT`) is not collected.
 - **No liveness heartbeat.** `NotFiring` relies on the kernel's run counters,
   which are off by default.
-- **Platform coverage.** Tested on x86-64 Debian 12 and Fedora 44 only.
+- **Platform coverage.** Tested on x86-64 Debian 12 and Fedora 44, and on
+  Ubuntu 24.04 for the BPF LSM scenarios only.
   Kernels built without `CONFIG_NETFILTER_NETLINK_HOOK`, such as Debian's cloud
   kernel, have only the memory view of netfilter hooks.
 - **Catalog is small.** It covers Falco, Tetragon, Tracee, bpftrace, systemd,

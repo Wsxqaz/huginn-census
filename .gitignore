@@ -2,3 +2,4 @@
 /tests/vm/out/
 /tests/vm/demo/.stage/
 __pycache__/
+/tests/vm/demo/*.mp4

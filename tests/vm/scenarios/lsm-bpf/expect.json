@@ -1,0 +1,29 @@
+{
+  "only_distros": ["fedora44", "ubuntu2404"],
+  "hooks": [
+    {
+      "desc": "BPF LSM link while the BPF LSM isn't active: attached, patched in, never called",
+      "only_distros": ["ubuntu2404"],
+      "match": {"class": "bpf_link", "raw": {"attach_type_name": "lsm_mac"}},
+      "expect": {"flags_include": ["unreachable"], "flags_exclude": ["unpatched"], "verdict_in": ["unexplained", "explained", "known"]}
+    },
+    {
+      "desc": "its program is unreachable too",
+      "only_distros": ["ubuntu2404"],
+      "match": {"class": "bpf_prog", "raw": {"name": "hgn_lsm_open"}},
+      "expect": {"flags_include": ["unreachable"]}
+    },
+    {
+      "desc": "BPF LSM link with the BPF LSM active is reachable",
+      "only_distros": ["fedora44"],
+      "match": {"class": "bpf_link", "raw": {"attach_type_name": "lsm_mac"}},
+      "expect": {"flags_exclude": ["unreachable", "unpatched"]}
+    },
+    {
+      "desc": "and so is its program",
+      "only_distros": ["fedora44"],
+      "match": {"class": "bpf_prog", "raw": {"name": "hgn_lsm_open"}},
+      "expect": {"flags_exclude": ["unreachable"]}
+    }
+  ]
+}

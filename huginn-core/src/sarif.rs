@@ -23,13 +23,12 @@ const SARIF_SCHEMA: &str =
 pub fn report_to_sarif(report: &Report) -> Value {
     let results: Vec<Value> = report.hooks.iter().map(hook_to_result).collect();
     let notifications: Vec<Value> = report
-        .host
-        .hooks_switched_off()
+        .host_warnings()
         .into_iter()
-        .map(|switch| {
+        .map(|text| {
             json!({
                 "level": "warning",
-                "message": { "text": format!("{switch}: registered hooks are not patched in and do not run") },
+                "message": { "text": text },
             })
         })
         .collect();
@@ -113,6 +112,7 @@ fn flag_name(f: &Flag) -> String {
         Flag::HidingTarget(s) => format!("HidingTarget({s})"),
         Flag::UnbackedCode(s) => format!("UnbackedCode({s})"),
         Flag::Unpatched(s) => format!("Unpatched({s})"),
+        Flag::Unreachable(s) => format!("Unreachable({s})"),
     }
 }
 

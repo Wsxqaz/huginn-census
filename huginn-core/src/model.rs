@@ -128,6 +128,10 @@ pub enum Flag {
     /// Registered, but its attach site is not patched into kernel code, so it
     /// doesn't run: a kill switch is off, or the patch was removed underneath it.
     Unpatched(String),
+    /// Registered and patched in, but the kernel never calls it: a BPF LSM
+    /// program while the BPF LSM isn't one of the active LSMs, or while the
+    /// LSM hook tables hold no active bpf entry for its hook.
+    Unreachable(String),
 }
 
 /// A kernel hook with every observation of it and the conclusions drawn.
