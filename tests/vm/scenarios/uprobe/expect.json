@@ -1,0 +1,33 @@
+{
+  "hooks": [
+    {
+      "desc": "bpftrace's uprobe on SSL_write: in the kernel's table and on bpftrace's perf event, a TLS plaintext reader",
+      "match": {"class": "uprobe", "raw": {"symbol": "SSL_write"}},
+      "expect": {
+        "sources_include": ["kmem_uprobes", "proc_perf_events"],
+        "observations_include": [{"capability": "tls_plaintext"}],
+        "owner_exe_contains": "bpftrace",
+        "flags_exclude": ["unreachable"],
+        "verdict_in": ["known", "explained"]
+      }
+    },
+    {
+      "desc": "the uprobe on the replaced copy stays on the old file, which nothing maps: Unreachable",
+      "match": {"class": "uprobe", "raw": {"nlink": 0}},
+      "expect": {
+        "sources_include": ["kmem_uprobes"],
+        "observations_include": [{"mapped": false}],
+        "flags_include": ["unreachable"]
+      }
+    },
+    {
+      "desc": "bpftrace's perf event names the path, where the new file has no uprobe: Unreachable",
+      "match": {"class": "uprobe", "raw": {"name": "/opt/hgn/libssl.so.3"}},
+      "expect": {
+        "sources_include": ["proc_perf_events"],
+        "sources_exclude": ["kmem_uprobes"],
+        "flags_include": ["unreachable"]
+      }
+    }
+  ]
+}

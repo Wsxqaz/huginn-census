@@ -148,6 +148,22 @@ DEMOS = {
         "focus_name": "hgn_cgskb",
         "focus": "BpfProg",
     },
+    "uprobe": {
+        "distro": "fedora44",
+        "caption": "Uprobes reading TLS plaintext, and one a library upgrade left behind",
+        "blind": [
+            ("bpftool shows programs on uprobes, not what they read",
+             "bpftool perf | grep uprobe"),
+            ("the copy of libssl was replaced; nothing says its probe is dead",
+             "ls -li /opt/hgn/"),
+        ],
+        "baseline_caption": "huginn before this change: uprobes by path, with nothing on what they read or which are dead",
+        "baseline_show": ["Uprobe"],
+        "show": ["Uprobe", "uprobes on", "tls_plaintext"],
+        "now_caption": "huginn now reads the kernel's uprobe table, names each probed function, and flags probes nothing can hit",
+        "flag": "Unreachable",
+        "focus": "Unreachable",
+    },
     "inline-hook": {
         "distro": "fedora44",
         "caption": "An inline jmp written directly into security_socket_connect — no hook API used",
@@ -168,7 +184,7 @@ DEMOS = {
 
 # Commands worth showing as the "planting" step; the rest of setup.sh is build
 # noise and assertions.
-PLANT_VERBS = ("insmod", "modprobe", "nft", "bpftool", "echo", "setsid", "mkdir", "rm", "systemd-run")
+PLANT_VERBS = ("insmod", "modprobe", "nft", "bpftool", "echo", "setsid", "mkdir", "rm", "systemd-run", "cp", "lib=$(ldconfig")
 
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
@@ -359,7 +375,7 @@ def record(scenario: str, spec: dict, stage: Path) -> Path:
     cast.line(f"{DIM}# plant the hook{RESET}" if before else f"{DIM}# plant the hooks{RESET}")
     for cmd in plant_commands(scenario):
         cast.prompt()
-        cast.typed(cmd if cmd.startswith(("echo", "nft")) else f"sudo {cmd}")
+        cast.typed(cmd if cmd.startswith(("echo", "nft", "lib=")) else f"sudo {cmd}")
         cast.pause(0.15)
     cast.pause(0.6)
     cast.line()

@@ -366,6 +366,16 @@ fn attribute_code_modules(hook: &mut Hook) -> bool {
         .collect(),
         (HookClass::Tracepoint, _) => from("kmem_tracepoints", "/probe_ref/module"),
         (HookClass::InlineHook, _) => from("kmem_text_entries", "/target_ref/module"),
+        (HookClass::Uprobe, _) => hook
+            .observations
+            .iter()
+            .filter(|o| o.source == "kmem_uprobes")
+            .filter_map(|o| o.raw["consumers"].as_array())
+            .flatten()
+            .flat_map(|c| [&c["handler_ref"]["module"], &c["ret_handler_ref"]["module"]])
+            .filter_map(|m| m.as_str())
+            .map(str::to_string)
+            .collect(),
         (HookClass::Notifier, _) => hook
             .observations
             .iter()

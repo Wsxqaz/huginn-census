@@ -193,6 +193,8 @@ pub struct ScanMeta {
     pub lsm_progs: HashMap<u64, String>,
     /// IDs of programs an LSM link (`lsm_mac`, `lsm_cgroup`) attaches.
     pub lsm_linked: HashSet<u64>,
+    /// uprobe_multi links in the link IDR, if `bpf_link_idr` ran.
+    pub uprobe_multi_links: Option<usize>,
 }
 
 /// One more read of a class's views, taken after the scan's.
@@ -491,6 +493,20 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
                     ("/slots/*/static_call", "/slots/*/static_call_ref"),
                 ],
                 "LSM hook function",
+            );
+        }
+        HookClass::Uprobe => {
+            note_uprobe_target(hook);
+            check_uprobe_reachable(hook, meta);
+            check_uprobe_multi_hidden(hook, meta);
+            check_code(
+                hook,
+                UPROBES_MEMORY,
+                &[
+                    ("/consumers/*/handler", "/consumers/*/handler_ref"),
+                    ("/consumers/*/ret_handler", "/consumers/*/ret_handler_ref"),
+                ],
+                "uprobe handler",
             );
         }
         HookClass::Notifier => check_code(
@@ -1125,6 +1141,108 @@ fn check_bpf_visibility(hook: &mut Hook, meta: &ScanMeta) {
     let _ = (has_a, has_b, b_has_data); // used in future milestone
 }
 
+const UPROBES_MEMORY: &str = "kmem_uprobes";
+
+/// uprobe_multi links in the link IDR, for [`check_uprobe_multi_hidden`];
+/// `None` unless the link IDR walk ran.
+pub fn uprobe_multi_links<'a>(
+    hooks: impl IntoIterator<Item = &'a Hook>,
+    ran_sources: &HashSet<String>,
+) -> Option<usize> {
+    ran_sources.contains("bpf_link_idr").then(|| {
+        hooks
+            .into_iter()
+            .filter(|h| h.class == HookClass::BpfLink)
+            .filter(|h| {
+                h.observations
+                    .iter()
+                    .any(|o| o.source == "bpf_link_idr" && o.raw["link_type_name"] == "uprobe_multi")
+            })
+            .count()
+    })
+}
+
+/// The file and function a uprobe is on, and what a probe there sees
+/// (`tls_plaintext`, `authentication`, `shell_input`), from whichever
+/// view could name them.
+fn note_uprobe_target(hook: &mut Hook) {
+    let first = |key: &str| {
+        hook.observations
+            .iter()
+            .find_map(|o| o.raw.get(key).filter(|v| !v.is_null()).cloned())
+    };
+    for key in ["path", "symbol", "capability"] {
+        if let Some(v) = first(key) {
+            hook.props.insert(key.into(), v);
+        }
+    }
+    if !hook.props.contains_key("path") {
+        // A perf event names its uprobe's file `name`
+        if let Some(t) = first("name") {
+            hook.props.insert("path".into(), t);
+        }
+    }
+}
+
+/// A uprobe nothing can hit: its file was deleted or renamed over, so no
+/// process can map it again, and no process still has it mapped. Package
+/// upgrades do this to every probe on the library they replace.
+fn check_uprobe_reachable(hook: &mut Hook, meta: &ScanMeta) {
+    let kmem: Vec<&serde_json::Value> = hook
+        .observations
+        .iter()
+        .filter(|o| o.source == UPROBES_MEMORY)
+        .map(|o| &o.raw)
+        .collect();
+    let why = if let Some(raw) = kmem.first() {
+        if raw["nlink"] != 0 || raw["mapped"] != false {
+            return;
+        }
+        "the probed file was deleted or replaced, and no process still maps it".to_string()
+    } else if meta.ran_sources.contains(UPROBES_MEMORY) {
+        // Seen only by a view that names the file by path: the kernel's
+        // table has no uprobe on the file at that path now
+        let path = hook.props.get("path").and_then(|p| p.as_str()).unwrap_or("?");
+        let path = path.trim_end_matches(" (deleted)").to_string();
+        if hook.observations.iter().any(|o| o.raw["deleted"] == true) {
+            format!("the probed file {path} was deleted or replaced")
+        } else if matches!(&hook.kernel_ref, KernelRef::Other(k) if k.starts_with("uprobe:inode "))
+            && hook.observations.iter().any(|o| o.source == "proc_perf_events")
+        {
+            format!("no uprobe is on the file now at {path}: it was replaced after the probe was made")
+        } else {
+            return;
+        }
+    } else {
+        return;
+    };
+    let flag = Flag::Unreachable(why);
+    if !hook.flags.contains(&flag) {
+        hook.flags.push(flag);
+    }
+}
+
+/// A uprobe_multi link's consumer in the kernel's table of uprobes, with no
+/// uprobe_multi link in the link IDR: the link was taken out of the IDR.
+fn check_uprobe_multi_hidden(hook: &mut Hook, meta: &ScanMeta) {
+    if meta.uprobe_multi_links != Some(0) {
+        return;
+    }
+    let multi = hook
+        .observations
+        .iter()
+        .filter(|o| o.source == UPROBES_MEMORY)
+        .filter_map(|o| o.raw["consumers"].as_array())
+        .flatten()
+        .any(|c| c["kind"] == "bpf_uprobe_multi");
+    if multi {
+        mark_inconsistent(
+            hook,
+            "a uprobe_multi link's handler is on this uprobe, but the link IDR has no uprobe_multi link".into(),
+        );
+    }
+}
+
 fn check_not_firing(hook: &mut Hook) {
     if hook.class != HookClass::BpfProg {
         return;
@@ -1180,6 +1298,7 @@ mod tests {
             bpf_lsm_slots: None,
             lsm_progs: HashMap::new(),
             lsm_linked: HashSet::new(),
+            uprobe_multi_links: None,
         }
     }
 
@@ -2413,5 +2532,142 @@ mod tests {
         check_hook(&mut h, &m);
         assert_ne!(h.verdict, Verdict::Inconsistent, "{:?}", h.props);
         assert_eq!(unpatched(&h), Some("ftrace_enabled=0"));
+    }
+
+    // ── uprobes ─────────────────────────────────────────────────────────
+
+    fn uprobe_hook(key: &str, obs: &[(&str, serde_json::Value)]) -> crate::model::Hook {
+        let mut h = hook_of(HookClass::Uprobe, obs);
+        h.kernel_ref = KernelRef::Other(key.into());
+        h
+    }
+
+    fn kmem_uprobe(nlink: u32, path: Option<&str>, kind: &str) -> (&'static str, serde_json::Value) {
+        (
+            UPROBES_MEMORY,
+            json!({
+                "ino": 77, "nlink": nlink, "offset": 0x3e2a0, "path": path,
+                "mapped": path.is_some(),
+                "symbol": path.map(|_| "SSL_write"),
+                "capability": path.map(|_| "tls_plaintext"),
+                "consumers": [{"kind": kind, "handler": "uprobe_dispatcher",
+                               "handler_ref": {"addr": "0xffffffff81000000", "symbol": "uprobe_dispatcher",
+                                               "module": null, "backing": "kallsyms"}}],
+            }),
+        )
+    }
+
+    fn uprobe_meta() -> ScanMeta {
+        let mut m = all_meta();
+        m.ran_sources.insert(UPROBES_MEMORY.into());
+        m
+    }
+
+    fn unreachable_why(h: &crate::model::Hook) -> Option<String> {
+        h.flags.iter().find_map(|f| match f {
+            Flag::Unreachable(w) => Some(w.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_uprobe_on_a_mapped_file_is_reachable_and_named() {
+        let mut h = uprobe_hook(
+            "uprobe:inode 77+0x3e2a0",
+            &[kmem_uprobe(1, Some("/usr/lib64/libssl.so.3"), "trace_uprobe")],
+        );
+        check_hook(&mut h, &uprobe_meta());
+        assert_eq!(unreachable_why(&h), None);
+        assert_eq!(h.props["symbol"], "SSL_write");
+        assert_eq!(h.props["capability"], "tls_plaintext");
+        assert_eq!(h.props["path"], "/usr/lib64/libssl.so.3");
+        assert_ne!(h.verdict, Verdict::Inconsistent);
+
+        // Not mapped, but still linked: the next process to map it hits it
+        let mut h = uprobe_hook("uprobe:inode 77+0x3e2a0", &[kmem_uprobe(1, None, "trace_uprobe")]);
+        check_hook(&mut h, &uprobe_meta());
+        assert_eq!(unreachable_why(&h), None);
+    }
+
+    #[test]
+    fn a_uprobe_on_a_replaced_file_nobody_maps_is_unreachable() {
+        let mut h = uprobe_hook("uprobe:inode 77+0x3e2a0", &[kmem_uprobe(0, None, "trace_uprobe")]);
+        check_hook(&mut h, &uprobe_meta());
+        assert_eq!(
+            unreachable_why(&h).as_deref(),
+            Some("the probed file was deleted or replaced, and no process still maps it")
+        );
+        // A process that mapped it before still hits it
+        let mut h = uprobe_hook(
+            "uprobe:inode 77+0x3e2a0",
+            &[kmem_uprobe(0, Some("/tmp/hgn/libssl.so.3 (deleted)"), "trace_uprobe")],
+        );
+        check_hook(&mut h, &uprobe_meta());
+        assert_eq!(unreachable_why(&h), None);
+    }
+
+    #[test]
+    fn a_held_uprobe_on_a_path_the_kernel_doesnt_probe_is_unreachable() {
+        let held = (
+            "proc_perf_events",
+            json!({"pid": 9, "fd_type": "uprobe", "name": "/tmp/hgn/libssl.so.3", "offset": 0x3e2a0}),
+        );
+        let mut h = uprobe_hook("uprobe:inode 99+0x3e2a0", &[held.clone()]);
+        check_hook(&mut h, &uprobe_meta());
+        assert_eq!(
+            unreachable_why(&h).as_deref(),
+            Some("no uprobe is on the file now at /tmp/hgn/libssl.so.3: it was replaced after the probe was made")
+        );
+        // Without the kernel's table, nothing to compare with
+        let mut h = uprobe_hook("uprobe:inode 99+0x3e2a0", &[held]);
+        check_hook(&mut h, &all_meta());
+        assert_eq!(unreachable_why(&h), None);
+        // A link naming a deleted file
+        let mut h = uprobe_hook(
+            "uprobe:/tmp/hgn/libssl.so.3+0x3e2a0",
+            &[("bpf_link_idr", json!({"path": "/tmp/hgn/libssl.so.3 (deleted)", "deleted": true}))],
+        );
+        check_hook(&mut h, &uprobe_meta());
+        assert_eq!(
+            unreachable_why(&h).as_deref(),
+            Some("the probed file /tmp/hgn/libssl.so.3 was deleted or replaced")
+        );
+        // A tracefs uprobe that isn't enabled isn't in the kernel's table
+        let mut h = uprobe_hook(
+            "uprobe:inode 99+0x42000",
+            &[(DYNAMIC_EVENTS, json!({"target": "/usr/bin/bash:0x00042000", "path": "/usr/bin/bash"}))],
+        );
+        check_hook(&mut h, &uprobe_meta());
+        assert_eq!(unreachable_why(&h), None);
+        assert_eq!(h.props["path"], "/usr/bin/bash");
+    }
+
+    #[test]
+    fn a_uprobe_multi_handler_with_no_uprobe_multi_link_is_inconsistent() {
+        let obs = [kmem_uprobe(1, Some("/usr/bin/bash"), "bpf_uprobe_multi")];
+        let mut m = uprobe_meta();
+        m.uprobe_multi_links = Some(1);
+        let mut h = uprobe_hook("uprobe:inode 77+0x3e2a0", &obs);
+        check_hook(&mut h, &m);
+        assert_ne!(h.verdict, Verdict::Inconsistent);
+        m.uprobe_multi_links = Some(0);
+        check_hook(&mut h, &m);
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        let mut h = uprobe_hook("uprobe:inode 77+0x3e2a0", &obs);
+        m.uprobe_multi_links = None;
+        check_hook(&mut h, &m);
+        assert_ne!(h.verdict, Verdict::Inconsistent, "the link IDR wasn't walked");
+    }
+
+    #[test]
+    fn a_uprobe_handler_in_no_module_is_unbacked() {
+        let (src, mut raw) = kmem_uprobe(1, Some("/usr/bin/bash"), "other");
+        raw["consumers"][0]["handler"] = json!("0xffffffffc0de0000");
+        raw["consumers"][0]["handler_ref"] =
+            json!({"addr": "0xffffffffc0de0000", "symbol": null, "module": null, "backing": "none"});
+        let mut h = uprobe_hook("uprobe:inode 77+0x3e2a0", &[(src, raw)]);
+        check_hook(&mut h, &uprobe_meta());
+        assert!(h.flags.contains(&Flag::UnbackedCode("0xffffffffc0de0000".into())));
+        assert_eq!(h.verdict, Verdict::Inconsistent);
     }
 }

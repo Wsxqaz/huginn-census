@@ -216,13 +216,21 @@ impl Collector for DynamicEvents {
 }
 
 pub(crate) fn parse_dynamic_events(text: &str) -> Vec<Observed> {
+    let mut syms = crate::uprobe::Symbolizer::default();
     text.lines()
         .filter(|l| !l.is_empty())
-        .filter_map(parse_dynevent_line)
+        .filter_map(|l| parse_dynevent_line(l, &mut syms))
         .collect()
 }
 
-fn parse_dynevent_line(line: &str) -> Option<Observed> {
+/// A uprobe target, `/file:0xoffset[(0xref)]`: the file and the offset.
+fn uprobe_target(target: &str) -> Option<(&str, u64)> {
+    let (path, off) = target.rsplit_once(':')?;
+    let off = off.split('(').next()?.trim_start_matches("0x");
+    Some((path, u64::from_str_radix(off, 16).ok()?))
+}
+
+fn parse_dynevent_line(line: &str, syms: &mut crate::uprobe::Symbolizer) -> Option<Observed> {
     // Split on the first space: "p[N]:group/event" vs rest
     let (spec, args) = line.split_once(' ').unwrap_or((line, ""));
     let args = args.trim();
@@ -262,11 +270,18 @@ fn parse_dynevent_line(line: &str) -> Option<Observed> {
         _ => (None, sym_mod),
     };
 
+    let mut extra = json!({});
     let (hook_class, kernel_ref) = if is_uprobe {
-        (
-            HookClass::Uprobe,
-            KernelRef::Other(format!("{group}/{event}")),
-        )
+        // Keyed like the kernel's own table of uprobes, by inode and offset
+        let kernel_ref = match uprobe_target(&target) {
+            Some((path, off)) => {
+                extra = syms.describe(path, off);
+                crate::uprobe::merge(&mut extra, json!({ "path": path, "offset": off }));
+                crate::uprobe::key_for_path(path, off).0
+            }
+            None => KernelRef::Other(format!("{group}/{event}")),
+        };
+        (HookClass::Uprobe, kernel_ref)
     } else if is_addr || sym.is_empty() {
         (
             HookClass::Kprobe,
@@ -281,18 +296,20 @@ fn parse_dynevent_line(line: &str) -> Option<Observed> {
         (HookClass::Kprobe, KernelRef::Function(key))
     };
 
+    let mut raw = json!({
+        "kind":   kind,
+        "group":  group,
+        "event":  event,
+        "target": target,
+        "module": module,
+        "args":   args,
+    });
+    crate::uprobe::merge(&mut raw, extra);
     Some(Observed {
         class: hook_class,
         kernel_ref,
         attach_point: Some(format!("{group}/{event}")),
-        raw: json!({
-            "kind":   kind,
-            "group":  group,
-            "event":  event,
-            "target": target,
-            "module": module,
-            "args":   args,
-        }),
+        raw,
     })
 }
 
@@ -553,6 +570,9 @@ p:hgn/abs 0x00000000a1b2c3d4
     fn de_uprobe() {
         let obs = parse_dynamic_events(DE_SAMPLE);
         assert_eq!(obs[3].class, HookClass::Uprobe);
+        let obs = parse_dynamic_events("p:hgn/w /nonexistent/libssl.so.3:0x0003e2a0(0x1234)\n");
+        assert_eq!(obs[0].kernel_ref, KernelRef::Other("uprobe:/nonexistent/libssl.so.3+0x3e2a0".into()));
+        assert_eq!(uprobe_target("/usr/bin/bash:0x00042000"), Some(("/usr/bin/bash", 0x42000)));
     }
 
     // ── kprobes/list ─────────────────────────────────────────────────────
