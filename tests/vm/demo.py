@@ -164,6 +164,21 @@ DEMOS = {
         "flag": "Unreachable",
         "focus": "Unreachable",
     },
+    "cgroup-shadow": {
+        "distro": "fedora44",
+        "caption": "A cgroup guard replaced by an override below it, still attached",
+        "blind": [
+            ("bpftool says the guard is attached", "bpftool cgroup show /sys/fs/cgroup/hgn-guard"),
+            ("but in escape/ only the override runs",
+             "bpftool cgroup show /sys/fs/cgroup/hgn-guard/escape effective"),
+        ],
+        "baseline_caption": "huginn before this change: the guard looks fine",
+        "baseline_show": ["BpfProg"],
+        "show": ["Shadowed"],
+        "now_caption": "huginn now checks what runs for the processes each cgroup program covers",
+        "flag": "Shadowed",
+        "focus": "Shadowed",
+    },
     "inline-hook": {
         "distro": "fedora44",
         "caption": "An inline jmp written directly into security_socket_connect — no hook API used",

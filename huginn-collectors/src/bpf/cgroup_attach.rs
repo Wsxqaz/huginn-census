@@ -16,6 +16,7 @@
 //! `bpf_prog_id:<id>` with `id_lookup` set, and found `Inconsistent`. One
 //! detached between the two queries is left out.
 
+use std::collections::HashMap;
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -74,12 +75,19 @@ pub fn attachments_under(root: &Path) -> Result<Vec<Observed>, CollectError> {
     let mut stack = vec![root.to_path_buf()];
     let mut walked = 0;
     let mut denied = false;
+    // What runs for each cgroup that has processes, by attach type
+    let mut effective: HashMap<(String, u32), Vec<u32>> = HashMap::new();
+    let mut populated: Vec<String> = Vec::new();
     while let Some(dir) = stack.pop() {
         walked += 1;
         if walked > MAX_CGROUPS {
             break;
         }
         let path = cgroup_path(root, &dir);
+        let has_procs = fs::read(dir.join("cgroup.procs")).is_ok_and(|p| !p.is_empty());
+        if has_procs {
+            populated.push(path.clone());
+        }
         if let Ok(f) = fs::File::open(&dir) {
             for &t in CGROUP_ATTACH_TYPES {
                 match sys::prog_query(f.as_raw_fd(), t, 0) {
@@ -91,6 +99,11 @@ pub fn attachments_under(root: &Path) -> Result<Vec<Observed>, CollectError> {
                     Err(libc::EPERM) | Err(libc::EACCES) => denied = true,
                     // EINVAL: an attach type this kernel doesn't know
                     Err(_) => {}
+                }
+                if has_procs {
+                    if let Ok((_, ids)) = sys::prog_query(f.as_raw_fd(), t, sys::BPF_F_QUERY_EFFECTIVE) {
+                        effective.insert((path.clone(), t), ids);
+                    }
                 }
             }
         }
@@ -105,7 +118,59 @@ pub fn attachments_under(root: &Path) -> Result<Vec<Observed>, CollectError> {
             "bpf_cgroup_attach: BPF_PROG_QUERY EPERM (need CAP_NET_ADMIN)".into(),
         ));
     }
+    for o in &mut out {
+        reach(&mut o.raw, &populated, &effective);
+    }
     Ok(out)
+}
+
+/// Whether an attachment runs for the processes it covers: those in its
+/// cgroup and every cgroup below. A program attached with
+/// `BPF_F_ALLOW_OVERRIDE` is replaced, for a cgroup below, by whatever
+/// that cgroup attaches itself. Adds `processes_below` (cgroups with
+/// processes it covers), `runs_for` (how many of them run it),
+/// `shadowed_in` (some that don't) and `replaced_by` (what runs there
+/// instead).
+fn reach(
+    raw: &mut serde_json::Value,
+    populated: &[String],
+    effective: &HashMap<(String, u32), Vec<u32>>,
+) {
+    let (Some(cgroup), Some(t), Some(id)) = (
+        raw["cgroup"].as_str().map(str::to_string),
+        raw["attach_type"].as_u64().map(|t| t as u32),
+        raw["prog_id"].as_u64().map(|i| i as u32),
+    ) else {
+        return;
+    };
+    let below = |p: &str| {
+        cgroup == "/" || p == cgroup || p.strip_prefix(cgroup.as_str()).is_some_and(|r| r.starts_with('/'))
+    };
+    let covered: Vec<&String> = populated.iter().filter(|p| below(p)).collect();
+    let mut runs = 0;
+    let mut shadowed = Vec::new();
+    let mut replaced_by: Vec<u32> = Vec::new();
+    for p in &covered {
+        // Not asked: can't tell, so count it as running
+        let Some(ids) = effective.get(&((*p).clone(), t)) else {
+            runs += 1;
+            continue;
+        };
+        if ids.contains(&id) {
+            runs += 1;
+        } else {
+            if shadowed.is_empty() {
+                replaced_by = ids.clone();
+            }
+            shadowed.push((*p).clone());
+        }
+    }
+    shadowed.sort();
+    shadowed.truncate(3);
+    raw["processes_below"] = json!(covered.len());
+    raw["runs_for"] = json!(runs);
+    raw["shadowed_in"] = json!(shadowed);
+    raw["replaced_by"] = json!(replaced_by);
 }
 
 fn is_cgroup2(dir: &Path) -> bool {
@@ -166,6 +231,40 @@ mod tests {
             cgroup_path(root, &root.join("system.slice/systemd-journald.service")),
             "/system.slice/systemd-journald.service"
         );
+    }
+
+    #[test]
+    fn an_override_below_shadows_an_attachment() {
+        let populated: Vec<String> = ["/guard/inside", "/guard/escape", "/other"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let effective = HashMap::from([
+            (("/guard/inside".to_string(), 1), vec![10]),
+            (("/guard/escape".to_string(), 1), vec![11]),
+            (("/other".to_string(), 1), vec![]),
+        ]);
+        let mut guard = json!({"cgroup": "/guard", "attach_type": 1, "prog_id": 10});
+        reach(&mut guard, &populated, &effective);
+        assert_eq!(guard["processes_below"], 2);
+        assert_eq!(guard["runs_for"], 1);
+        assert_eq!(guard["shadowed_in"], json!(["/guard/escape"]));
+        assert_eq!(guard["replaced_by"], json!([11]));
+
+        let mut pass = json!({"cgroup": "/guard/escape", "attach_type": 1, "prog_id": 11});
+        reach(&mut pass, &populated, &effective);
+        assert_eq!(pass["runs_for"], 1);
+        assert_eq!(pass["shadowed_in"], json!([]));
+
+        let mut empty = json!({"cgroup": "/hgn", "attach_type": 1, "prog_id": 12});
+        reach(&mut empty, &populated, &effective);
+        assert_eq!(empty["processes_below"], 0);
+
+        // `/guardian` isn't below `/guard`
+        let populated = vec!["/guardian".to_string()];
+        let mut guard = json!({"cgroup": "/guard", "attach_type": 1, "prog_id": 10});
+        reach(&mut guard, &populated, &effective);
+        assert_eq!(guard["processes_below"], 0);
     }
 
     #[test]

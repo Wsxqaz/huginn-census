@@ -113,6 +113,8 @@ fn flag_name(f: &Flag) -> String {
         Flag::UnbackedCode(s) => format!("UnbackedCode({s})"),
         Flag::Unpatched(s) => format!("Unpatched({s})"),
         Flag::Unreachable(s) => format!("Unreachable({s})"),
+        Flag::Shadowed(s) => format!("Shadowed({s})"),
+        Flag::ForeignMapHolder(s) => format!("ForeignMapHolder({s})"),
     }
 }
 

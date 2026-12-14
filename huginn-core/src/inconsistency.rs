@@ -422,7 +422,10 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
             check_trampoline(hook, meta);
             check_lsm_reachable(hook, meta);
         }
-        HookClass::BpfProg => check_lsm_reachable(hook, meta),
+        HookClass::BpfProg => {
+            check_lsm_reachable(hook, meta);
+            check_cgroup_reach(hook);
+        }
         HookClass::Kprobe => {
             check_kprobe_armed(hook, meta);
             check_kprobe_table(hook, meta);
@@ -1062,6 +1065,7 @@ const BPF_HOLDERS: &[(&str, &str)] = &[
     ("proc_perf_events", "a perf event"),
     ("bpf_cgroup_attach", "a cgroup attachment"),
     ("bpffs_pins", "a bpffs pin"),
+    ("proc_bpf_map_holders", "a process holding its map"),
 ];
 
 fn check_bpf_visibility(hook: &mut Hook, meta: &ScanMeta) {
@@ -1139,6 +1143,60 @@ fn check_bpf_visibility(hook: &mut Hook, meta: &ScanMeta) {
     // This is suspicious but has benign causes (symbol eviction, map progs, etc.).
     // We set a weaker flag rather than Inconsistent.
     let _ = (has_a, has_b, b_has_data); // used in future milestone
+}
+
+/// A cgroup program that runs for none of the processes its attachments
+/// cover is `Unreachable`; one replaced by an override below for some of
+/// them is `Shadowed` (`bpf_cgroup_attach`'s `processes_below`, `runs_for`,
+/// `shadowed_in`, `replaced_by`).
+fn check_cgroup_reach(hook: &mut Hook) {
+    let atts: Vec<&serde_json::Value> = hook
+        .observations
+        .iter()
+        .filter(|o| o.source == "bpf_cgroup_attach")
+        .map(|o| &o.raw)
+        .filter(|r| r.get("processes_below").is_some())
+        .collect();
+    if atts.is_empty() {
+        return;
+    }
+    let mut flags = Vec::new();
+    if atts.iter().all(|r| r["processes_below"] == 0) {
+        let cgroups: Vec<&str> = atts.iter().filter_map(|r| r["cgroup"].as_str()).collect();
+        flags.push(Flag::Unreachable(format!(
+            "no process is in {} or below",
+            cgroups.join(", ")
+        )));
+    }
+    for r in atts {
+        let Some(shadowed) = r["shadowed_in"].as_array().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let in_: Vec<&str> = shadowed.iter().filter_map(|s| s.as_str()).collect();
+        let by: Vec<String> = r["replaced_by"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_u64())
+            .map(|i| i.to_string())
+            .collect();
+        let instead = if by.is_empty() {
+            "nothing runs there".to_string()
+        } else {
+            format!("program {} runs there instead", by.join(", "))
+        };
+        flags.push(Flag::Shadowed(format!(
+            "{} {}: for the processes in {}, {instead}",
+            r["attach_type_name"].as_str().unwrap_or("?"),
+            r["cgroup"].as_str().unwrap_or("?"),
+            in_.join(", "),
+        )));
+    }
+    for f in flags {
+        if !hook.flags.contains(&f) {
+            hook.flags.push(f);
+        }
+    }
 }
 
 const UPROBES_MEMORY: &str = "kmem_uprobes";
@@ -2669,5 +2727,42 @@ mod tests {
         check_hook(&mut h, &uprobe_meta());
         assert!(h.flags.contains(&Flag::UnbackedCode("0xffffffffc0de0000".into())));
         assert_eq!(h.verdict, Verdict::Inconsistent);
+    }
+
+    // ── cgroup reach ────────────────────────────────────────────────────
+
+    fn attached(cgroup: &str, below: u64, runs: u64, shadowed: &[&str], by: &[u64]) -> (&'static str, serde_json::Value) {
+        (
+            "bpf_cgroup_attach",
+            json!({"cgroup": cgroup, "attach_type_name": "cgroup_inet_egress", "prog_id": 10,
+                   "processes_below": below, "runs_for": runs, "shadowed_in": shadowed, "replaced_by": by}),
+        )
+    }
+
+    #[test]
+    fn a_cgroup_program_overridden_below_is_shadowed() {
+        let mut h = hook_of(HookClass::BpfProg, &[attached("/guard", 2, 1, &["/guard/escape"], &[11])]);
+        check_hook(&mut h, &all_meta());
+        assert!(h.flags.contains(&Flag::Shadowed(
+            "cgroup_inet_egress /guard: for the processes in /guard/escape, program 11 runs there instead".into()
+        )));
+        assert!(!h.flags.iter().any(|f| matches!(f, Flag::Unreachable(_))));
+    }
+
+    #[test]
+    fn a_cgroup_program_with_no_process_below_is_unreachable() {
+        let mut h = hook_of(
+            HookClass::BpfProg,
+            &[attached("/hgn", 0, 0, &[], &[]), attached("/hgn2", 0, 0, &[], &[])],
+        );
+        check_hook(&mut h, &all_meta());
+        assert!(h.flags.contains(&Flag::Unreachable("no process is in /hgn, /hgn2 or below".into())));
+        // One attachment with processes is enough
+        let mut h = hook_of(
+            HookClass::BpfProg,
+            &[attached("/hgn", 0, 0, &[], &[]), attached("/system.slice/a.service", 1, 1, &[], &[])],
+        );
+        check_hook(&mut h, &all_meta());
+        assert!(h.flags.is_empty());
     }
 }

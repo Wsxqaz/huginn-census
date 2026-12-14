@@ -74,6 +74,7 @@ CORE_COLLECTORS = [
     "proc_perf_events",
     "bpf_cgroup_attach",
     "bpffs_pins",
+    "proc_bpf_map_holders",
     "proc_fanotify",
     "nfnetlink_hooks",
     "tracefs_enabled_functions",

@@ -296,8 +296,45 @@ fn attribute_bpf(hook: &mut Hook) {
         }
     }
 
+    for holder in foreign_map_holders(hook, &owner) {
+        hook.flags.push(Flag::ForeignMapHolder(holder));
+    }
+
     hook.verdict = pkg_verdict(&owner);
     hook.owner = Some(owner);
+}
+
+/// Holders of the program's maps (`proc_bpf_map_holders`) that aren't its
+/// owner: a process not among the owner's, running neither the owner's
+/// executable nor one from the owner's package. At most three, by map.
+fn foreign_map_holders(hook: &Hook, owner: &Owner) -> Vec<String> {
+    let mut out = Vec::new();
+    for o in hook.observations.iter().filter(|o| o.source == "proc_bpf_map_holders") {
+        let (Some(pid), Some(map)) = (o.raw["map_holder_pid"].as_u64(), o.raw["map_id"].as_u64())
+        else {
+            continue;
+        };
+        let pid = pid as u32;
+        if owner.pids.contains(&pid) {
+            continue;
+        }
+        let exe = fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| p.display().to_string());
+        if exe.is_some() && exe == owner.exe {
+            continue;
+        }
+        if let (Some(e), Some(pkg)) = (&exe, &owner.package) {
+            if path_package(e).as_ref() == Some(pkg) {
+                continue;
+            }
+        }
+        out.push(format!("map {map} is held by pid {pid} ({})", exe.as_deref().unwrap_or("?")));
+    }
+    out.sort();
+    out.dedup();
+    out.truncate(3);
+    out
 }
 
 fn attribute_module(hook: &mut Hook) {
@@ -527,6 +564,25 @@ mod tests {
         attribute_hook(&mut h);
         assert!(h.flags.contains(&Flag::Orphan));
         assert!(!h.props.contains_key("pins"));
+    }
+
+    #[test]
+    fn map_holders_other_than_the_owner_are_foreign() {
+        let me = std::process::id();
+        let exe = fs::read_link("/proc/self/exe").unwrap().display().to_string();
+        let mut h = bpf_hook(vec![]);
+        let holder = |pid: u32, map: u32| crate::model::Observation {
+            source: "proc_bpf_map_holders".into(),
+            group: SourceGroup::C,
+            raw: serde_json::json!({ "map_holder_pid": pid, "map_id": map }),
+        };
+        h.observations = vec![holder(me, 5), holder(u32::MAX, 6)];
+        let owner = Owner { pids: vec![me], exe: Some(exe.clone()), ..Default::default() };
+        assert_eq!(foreign_map_holders(&h, &owner), vec![format!("map 6 is held by pid {} (?)", u32::MAX)]);
+        // Another process running the owner's executable is not foreign
+        let owner = Owner { pids: vec![1], exe: Some(exe), ..Default::default() };
+        h.observations = vec![holder(me, 5)];
+        assert!(foreign_map_holders(&h, &owner).is_empty());
     }
 
     #[test]
