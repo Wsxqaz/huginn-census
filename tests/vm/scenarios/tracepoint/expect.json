@@ -29,6 +29,14 @@
       "desc": "perf-based BPF tracepoint program (probe named after the event or its class, by kernel)",
       "match": {"class": "tracepoint", "raw": {"tracepoint": "sched_process_exit"}},
       "expect": {"verdict_in": ["unexplained"], "flags_exclude": ["unbacked_code"]}
+    },
+    {
+      "desc": "bpftrace's tracepoint program is found through its perf event",
+      "match": {"class": "bpf_prog", "owner_exe_contains": "bpftrace"},
+      "expect": {
+        "sources_include": ["proc_perf_events"],
+        "observations_include": [{"fd_type": "tracepoint", "name": "sched_process_exit"}]
+      }
     }
   ]
 }

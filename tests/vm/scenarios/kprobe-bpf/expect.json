@@ -1,0 +1,23 @@
+{
+  "hooks": [
+    {
+      "desc": "the kprobe is owned by bpftrace, through its perf event",
+      "match": {"class": "kprobe", "ref_kind": "function", "ref_value": "do_unlinkat"},
+      "expect": {
+        "sources_include": ["tracefs_kprobes_list", "proc_perf_events"],
+        "observations_include": [{"fd_type": "kprobe", "name": "do_unlinkat"}],
+        "owner_exe_contains": "bpftrace"
+      }
+    },
+    {
+      "desc": "the kprobe program is held by bpftrace and Known",
+      "match": {"class": "bpf_prog", "owner_exe_contains": "bpftrace"},
+      "expect": {
+        "groups_include": ["A", "C"],
+        "sources_include": ["proc_perf_events"],
+        "flags_exclude": ["orphan"],
+        "verdict_in": ["known"]
+      }
+    }
+  ]
+}

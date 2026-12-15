@@ -1,0 +1,25 @@
+{
+  "hooks": [
+    {
+      "desc": "filter attached to a cgroup with no link, no holder and no pin: orphaned, with its cgroup as attach point",
+      "match": {"class": "bpf_prog", "raw": {"name": "hgn_cgskb"}},
+      "expect": {
+        "groups_include": ["A", "C"],
+        "sources_include": ["bpf_cgroup_attach"],
+        "sources_exclude": ["bpffs_pins", "proc_bpf_fdinfo"],
+        "observations_include": [{"cgroup": "/hgn", "attach_type_name": "cgroup_inet_egress", "attach_flags": "multi"}],
+        "flags_include": ["orphan"],
+        "verdict_in": ["unexplained"]
+      }
+    },
+    {
+      "desc": "systemd's IP firewall on the unit's cgroup is Known",
+      "match": {"class": "bpf_prog", "raw": {"name": "sd_fw_egress"}},
+      "expect": {
+        "sources_include": ["bpf_cgroup_attach"],
+        "observations_include": [{"cgroup": "/system.slice/hgn-fw.service"}],
+        "verdict_in": ["known"]
+      }
+    }
+  ]
+}

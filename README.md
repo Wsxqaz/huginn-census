@@ -115,6 +115,10 @@ host really is. See also `man ./dist/huginn.8`.
 | BPF links | `bpf_link_idr` | `BPF_LINK_GET_NEXT_ID` | A |
 | BPF programs | `bpf_kallsyms` | `bpf_prog_<tag>` symbols in `/proc/kallsyms` | B |
 | BPF programs | `proc_bpf_fdinfo` | `anon_inode:bpf-prog` fds in `/proc/*/fdinfo` | C |
+| BPF links | `proc_bpf_fdinfo` | `anon_inode:bpf_link` fds in `/proc/*/fdinfo` | C |
+| BPF programs, kprobes and uprobes on perf events | `proc_perf_events` | `BPF_TASK_FD_QUERY` on each `anon_inode:[perf_event]` fd | C |
+| BPF programs attached to cgroups | `bpf_cgroup_attach` | `BPF_PROG_QUERY` on every cgroup of the v2 tree | C |
+| BPF programs and links pinned in a bpffs | `bpffs_pins` | `BPF_OBJ_GET` on every file of every mounted bpffs | C |
 | ftrace / fentry trampolines | `tracefs_enabled_functions` | tracefs `enabled_functions` | E |
 | kprobes, uprobes, fprobes | `tracefs_dynamic_events` | tracefs `dynamic_events` | – |
 | kprobes (incl. BPF perf kprobes) | `tracefs_kprobes_list` | `/sys/kernel/debug/kprobes/list` | – |
@@ -139,6 +143,44 @@ single point of failure, so they count as one view. A BPF program seen in
 kallsyms (B) or in a process's fd table (C) but missing from the kernel's
 program list (A) is `Inconsistent`. A program missing from kallsyms alone is
 not, because that has benign causes such as the JIT being off.
+
+**Holders other than a process's program fd.** A program can be kept
+loaded and attached by more than an fd on it. Each of these is an owner or
+an attach point:
+
+- **BPF links** held by a process (`anon_inode:bpf_link`): the link, and
+  the program it keeps loaded, are attributed to the process, like a
+  program fd. A tool that closed its program fd after attaching (bpftrace,
+  libbpf skeletons) still owns its programs.
+- **Perf events.** A program attached to a kprobe, uprobe or tracepoint
+  through a perf event (bpftrace, libbpf's `attach_kprobe`, Aya) is owned
+  by the process holding the event's fd, found with `BPF_TASK_FD_QUERY` as
+  `bpftool perf` does. The kprobe in `kprobes/list` gets that owner too.
+- **Cgroups.** `BPF_PROG_QUERY` on each cgroup lists what is attached to
+  it, including programs attached the old way (`BPF_PROG_ATTACH`), which
+  make no link: systemd's IP firewall and device filters, container
+  runtimes' device filters. Each attachment records the cgroup, the attach
+  type (`cgroup_inet_egress`) and the attach flags (`override`, `multi`). A
+  program a cgroup lists that the kernel can't open by its id was taken out
+  of the program IDR while still attached, and is `Inconsistent`.
+- **bpffs pins.** A pinned program or link needs no process. It is opened
+  through the pin, not the IDR, and its paths go in the hook's `pins`; a
+  pinned hook is not `Orphan`. A pinned link pins its program too.
+
+All four are group C: a program or link they show and the IDR walk
+doesn't is `Inconsistent`, and the message names what showed it (`in a
+bpffs pin but not the bpf prog IDR`).
+
+**Cgroup filters with no holder.** systemd and container runtimes attach a
+filter and close it. Such a program is `Known` when its type and name are
+the tool's and every cgroup it is attached to is the kind the tool makes
+(the hook's `cgroup_filter` names which):
+- systemd IP firewall (`cgroup_skb`, `sd_fw_ingress`/`sd_fw_egress`) and
+  device filter (`cgroup_device`, `sd_devices`), on unit cgroups
+  (`*.slice`, `*.scope`, `*.service`, ...);
+- container runtime device filters (`cgroup_device`) on pod and container
+  cgroups (`kubepods*`, `docker-*`, `cri-containerd-*`, `crio-*`,
+  `libpod-*`).
 
 **Containers.** Netfilter hooks are read in every network namespace huginn can
 reach: through a process, an open namespace fd, or a bind mount under
@@ -289,7 +331,8 @@ already loaded or built in. Otherwise it is reported as skipped. Run
 | `Inconsistent` | Seen by some independent views and hidden from others. Investigate first. |
 
 Flags add detail:
-- `Orphan`: no process holds the program open.
+- `Orphan`: no process holds the program or link open, and no bpffs pin
+  keeps it.
 - `DeletedExe` / `MemfdExe`: the owner runs from a deleted file or from memory.
 - `NotFiring`: the program never ran. Only reported while
   `kernel.bpf_stats_enabled=1`, because the run counters don't advance
@@ -328,7 +371,8 @@ tests/vm/run.py       # end-to-end tests in disposable VMs
 The VM suite boots clean Debian 12 (kernel 6.1) and Fedora 44 (6.19) cloud
 images, and Ubuntu 24.04 (6.8, BPF LSM built in but not active) for the
 scenarios it lists, under qemu/KVM without root. In each one it creates known hooks (pinned
-and process-held BPF programs, an fentry program, a kprobe, nft chains, an
+and process-held BPF programs, an fentry program, a kprobe, a BPF kprobe held
+through a perf event, cgroup filters attached with no link, nft chains, an
 out-of-tree module that hooks functions through ftrace and kprobes and adds a
 netfilter hook, visible or unlinked from the module list, and a livepatch,
 visible or removed from sysfs), scans, and checks the report. It also fails any scan that makes the kernel load a
@@ -371,8 +415,9 @@ PLAN.md             design notes and milestones
 
 ## Known gaps
 
-- **BPF links are not attributed.** Only program fds are scanned, so links held
-  by a running tool (bpftrace's, for example) show as `Orphan`/`Unexplained`.
+- **Links only the kernel holds.** A link no process holds and no bpffs pins
+  (a cgroup link whose fd was closed, or one a kernel subsystem keeps) still
+  shows `Orphan`.
 - **ftrace trampolines are not attributed.** A trampoline in `enabled_functions`
   is not yet joined back to the BPF program or link that installed it.
 - **Inline hooks: entries of core text only.** A patch deeper in a function,

@@ -132,6 +132,22 @@ DEMOS = {
         "flag": "Unreachable",
         "focus": "BpfLink",
     },
+    "cgroup-attach": {
+        "distro": "fedora44",
+        "caption": "Cgroup filters no process holds: systemd's, and one attached with no link",
+        "blind": [
+            ("a filter is attached to /hgn", "bpftool cgroup show /sys/fs/cgroup/hgn"),
+            ("no process holds it and no pin keeps it",
+             "bpftool prog show name hgn_cgskb | grep -E 'pids|pinned' || echo '(no holder, no pin)'"),
+        ],
+        "baseline_caption": "huginn before this change: an orphan, and nothing says where it's attached",
+        "baseline_show": ["Orphan"],
+        "baseline_explain": True,
+        "show": ["Orphan"],
+        "now_caption": "huginn now reads each cgroup's attachments: the same orphan, with the cgroup it filters",
+        "focus_name": "hgn_cgskb",
+        "focus": "BpfProg",
+    },
     "inline-hook": {
         "distro": "fedora44",
         "caption": "An inline jmp written directly into security_socket_connect — no hook API used",
@@ -152,7 +168,7 @@ DEMOS = {
 
 # Commands worth showing as the "planting" step; the rest of setup.sh is build
 # noise and assertions.
-PLANT_VERBS = ("insmod", "modprobe", "nft", "bpftool", "echo", "setsid")
+PLANT_VERBS = ("insmod", "modprobe", "nft", "bpftool", "echo", "setsid", "mkdir", "rm", "systemd-run")
 
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
@@ -257,6 +273,15 @@ def picked(lines: list[str], wanted: list[str]) -> list[str]:
     return [l for l in lines if any(w in l for w in wanted)]
 
 
+def hook_by_name(guest, report: str, name: str) -> str:
+    """The id of the hook in a JSON report in the guest with an observation of
+    the program `name` (summary lines carry no program name)"""
+    return guest.ssh(
+        "python3 -c 'import json,sys; print(next(h[\"id\"] for h in json.load(open(\"" + report + "\"))[\"hooks\"]"
+        f" if any(o[\"raw\"].get(\"name\") == \"{name}\" for o in h[\"observations\"])))'"
+    ).stdout.strip()
+
+
 def record(scenario: str, spec: dict, stage: Path) -> Path:
     distro = spec["distro"]
     work = Path(tempfile.mkdtemp(prefix=f"hgn-demo-{scenario}-"))
@@ -283,11 +308,17 @@ def record(scenario: str, spec: dict, stage: Path) -> Path:
         blind = [(cap, cmd, guest.ssh(f"cd /opt/huginn-test && sudo {cmd}", check=False).stdout.rstrip())
                  for cap, cmd in spec["blind"]]
 
-        baseline = None
+        baseline = old_explain = None
         if (stage / "huginn-baseline").exists() and "baseline_show" in spec:
             old = guest.ssh("sudo /opt/huginn-test/huginn-baseline scan").stdout.splitlines()
             baseline = [l for l in old if l.startswith("host ") or l.endswith(" hooks")
                         or l.startswith("warning:")] + picked(old, spec["baseline_show"])
+            if spec.get("baseline_explain") and "focus_name" in spec:
+                guest.ssh("sudo /opt/huginn-test/huginn-baseline scan --json > /tmp/old.json")
+                old_id = hook_by_name(guest, "/tmp/old.json", spec["focus_name"])
+                old_explain = (old_id, guest.ssh(
+                    f"sudo /opt/huginn-test/huginn-baseline explain {old_id} /tmp/old.json | grep -v '^    '"
+                ).stdout.rstrip())
         pretty = guest.ssh("sudo /opt/huginn-test/huginn scan").stdout
         guest.ssh("sudo /opt/huginn-test/huginn scan --json > /tmp/r.json")
         host_line = next((l for l in pretty.splitlines() if l.startswith("host ")), "")
@@ -297,6 +328,9 @@ def record(scenario: str, spec: dict, stage: Path) -> Path:
         hit = next((l for l in inconsistent if spec["focus"] in l and not l.startswith("warning:")),
                    inconsistent[0])
         hook_id = hit.split()[0]
+        if "focus_name" in spec:
+            # Summary lines carry no program name: find the hook in the JSON
+            hook_id = hook_by_name(guest, "/tmp/r.json", spec["focus_name"])
         explain = guest.ssh(
             f"sudo /opt/huginn-test/huginn explain {hook_id} /tmp/r.json | grep -v '^    '"
         ).stdout.rstrip()
@@ -348,10 +382,18 @@ def record(scenario: str, spec: dict, stage: Path) -> Path:
         cast.pause(0.3)
         cast.output("\n".join(baseline))
         cast.pause(1.2)
+        if old_explain:
+            cast.prompt()
+            cast.typed(f"sudo huginn-old explain {old_explain[0]}")
+            cast.pause(0.3)
+            cast.output(color_explain(old_explain[1]))
+            cast.pause(1.2)
         cast.line()
 
     show = spec.get("show", ["Inconsistent"])
-    if "flag" in spec:
+    if "now_caption" in spec:
+        cast.line(f"{DIM}# {spec['now_caption']}{RESET}")
+    elif "flag" in spec:
         cast.line(f"{DIM}# huginn now checks the hook can be called, not only that it is attached{RESET}")
     else:
         cast.line(f"{DIM}# huginn reconciles every source and flags what disagrees{RESET}")

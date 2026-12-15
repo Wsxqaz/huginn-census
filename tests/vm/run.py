@@ -71,6 +71,9 @@ CORE_COLLECTORS = [
     "bpf_kallsyms",
     "bpf_link_idr",
     "proc_bpf_fdinfo",
+    "proc_perf_events",
+    "bpf_cgroup_attach",
+    "bpffs_pins",
     "proc_fanotify",
     "nfnetlink_hooks",
     "tracefs_enabled_functions",
@@ -106,11 +109,15 @@ def run(cmd, **kw) -> subprocess.CompletedProcess:
 
 def build_stage(stage: Path) -> None:
     """Build everything that gets copied into the guest into `stage`."""
-    log("building static huginn (musl)")
-    run(["cargo", "build", "--release", "--quiet", "--target", "x86_64-unknown-linux-musl",
-         "-p", "huginn-cli"], cwd=REPO)
+    # HUGINN_PREBUILT: a binary built beforehand, so a run started under a VM
+    # slot doesn't hold the slot while cargo waits for the build lock
+    prebuilt = os.environ.get("HUGINN_PREBUILT")
+    if not prebuilt:
+        log("building static huginn (musl)")
+        run(["cargo", "build", "--release", "--quiet", "--target", "x86_64-unknown-linux-musl",
+             "-p", "huginn-cli"], cwd=REPO)
     stage.mkdir(parents=True)
-    shutil.copy2(REPO / "target/x86_64-unknown-linux-musl/release/huginn", stage / "huginn")
+    shutil.copy2(prebuilt or REPO / "target/x86_64-unknown-linux-musl/release/huginn", stage / "huginn")
 
     bpf_out = stage / "bpf"
     bpf_out.mkdir()

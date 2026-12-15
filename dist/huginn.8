@@ -85,8 +85,10 @@ Strong signal of evasion or tampering; investigate immediately.
 .SH FLAGS
 .TP
 .B Orphan
-No live process holds an open fd for this BPF program.  Normal for pinned
-programs; suspicious when combined with \fBInconsistent\fR.
+No live process holds an open fd for this BPF program or link (directly, or
+through a link or perf event), and no bpffs pin keeps it.  Normal for filters
+attached to a cgroup and closed; suspicious when combined with
+\fBInconsistent\fR.
 .TP
 .B DeletedExe
 The owning process's executable has been deleted from disk since launch.

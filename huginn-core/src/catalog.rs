@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::model::{Flag, Hook, HookClass, Owner, Verdict};
+use crate::model::{Hook, HookClass, Owner, Verdict};
 
 #[derive(Debug, Clone)]
 pub struct CatalogEntry {
@@ -193,7 +193,7 @@ pub fn kernel_prog_counts<'a>(
 }
 
 /// The kernel's own program this hook is, if it is one: a BPF program
-/// no process holds whose name, type and attach function are all the
+/// no process holds or pins whose name, type and attach function are all the
 /// kernel's, and the only program in the scan that is (`counts`, from
 /// [`kernel_prog_counts`]). One a process holds, one with the name only,
 /// or one of two or more matching programs (the kernel's and a copy, which
@@ -202,9 +202,17 @@ pub fn kernel_prog_match(
     hook: &Hook,
     counts: &HashMap<&'static str, usize>,
 ) -> Option<&'static KernelProg> {
+    // No process holds it, and nothing pins it but the kernel: bpf_preload
+    // pins its iterators' links as each bpffs mount's maps.debug and
+    // progs.debug.
+    let kernel_pin = |p: &str| p.ends_with("/maps.debug") || p.ends_with("/progs.debug");
     if hook.class != HookClass::BpfProg
-        || !hook.flags.contains(&Flag::Orphan)
         || hook.owner.as_ref().is_some_and(|o| !o.pids.is_empty())
+        || hook
+            .observations
+            .iter()
+            .filter_map(|o| o.raw["pin"].as_str())
+            .any(|p| !kernel_pin(p))
     {
         return None;
     }
@@ -213,6 +221,108 @@ pub fn kernel_prog_match(
         .iter()
         .find_map(|o| kernel_prog_of(&o.raw))?;
     (counts.get(k.name) == Some(&1)).then_some(k)
+}
+
+/// A program that systemd or a container runtime attaches to a cgroup and
+/// then closes, so no process holds it. It is told by its type, its name,
+/// and every cgroup it is attached to (`bpf_cgroup_attach`): all of them
+/// must be the kind that tool makes.
+#[derive(Debug, Clone)]
+pub struct CgroupFilter {
+    pub name: &'static str,
+    pub vendor: &'static str,
+    /// `prog_type_name`
+    pub prog_type: &'static str,
+    /// Program names it uses; empty for any (runc's are unnamed)
+    pub prog_names: &'static [&'static str],
+    /// What every cgroup it is attached to must be
+    pub cgroups: fn(&str) -> bool,
+}
+
+/// A cgroup systemd made for a unit: a slice, scope, service, socket or
+/// mount, at any depth (`/system.slice/systemd-journald.service`).
+pub fn unit_cgroup(path: &str) -> bool {
+    let Some(top) = path.split('/').find(|p| !p.is_empty()) else {
+        return false;
+    };
+    [".slice", ".scope", ".service", ".socket", ".mount"]
+        .iter()
+        .any(|s| top.ends_with(s))
+}
+
+/// A cgroup a container runtime made: Kubernetes pods (`kubepods...`, under
+/// systemd's `kubepods.slice` or the cgroupfs driver's `/kubepods`) and
+/// Docker, containerd, CRI-O and Podman containers.
+pub fn container_cgroup(path: &str) -> bool {
+    path.split('/').any(|p| {
+        p.starts_with("kubepods")
+            || ["docker-", "cri-containerd-", "crio-", "libpod-"]
+                .iter()
+                .any(|pre| p.starts_with(pre))
+            || p == "docker"
+    })
+}
+
+pub static CGROUP_FILTERS: &[CgroupFilter] = &[
+    // src/core/bpf-firewall.c: IPAddressAllow=, IPAddressDeny=, IPAccounting=
+    // (journald, logind and udevd ship with IPAddressDeny=any)
+    CgroupFilter {
+        name: "systemd IP firewall",
+        vendor: "systemd",
+        prog_type: "cgroup_skb",
+        prog_names: &["sd_fw_ingress", "sd_fw_egress"],
+        cgroups: unit_cgroup,
+    },
+    // src/core/bpf-devices.c: DevicePolicy=, DeviceAllow=
+    CgroupFilter {
+        name: "systemd device filter",
+        vendor: "systemd",
+        prog_type: "cgroup_device",
+        prog_names: &["sd_devices"],
+        cgroups: unit_cgroup,
+    },
+    // runc, crun: each container's device allowlist
+    CgroupFilter {
+        name: "container runtime device filter",
+        vendor: "container runtime",
+        prog_type: "cgroup_device",
+        prog_names: &[],
+        cgroups: container_cgroup,
+    },
+];
+
+const CGROUP_ATTACH: &str = "bpf_cgroup_attach";
+
+/// The cgroup filter this hook is: a program no process holds, of the
+/// filter's type and name, attached to at least one cgroup and only to
+/// cgroups of the filter's kind.
+pub fn cgroup_filter_match(hook: &Hook) -> Option<&'static CgroupFilter> {
+    if hook.class != HookClass::BpfProg || hook.owner.as_ref().is_some_and(|o| !o.pids.is_empty()) {
+        return None;
+    }
+    let prog_type = hook
+        .observations
+        .iter()
+        .find_map(|o| o.raw["prog_type_name"].as_str())?;
+    let name = hook
+        .observations
+        .iter()
+        .find_map(|o| o.raw["name"].as_str())
+        .unwrap_or("");
+    let cgroups: Vec<&str> = hook
+        .observations
+        .iter()
+        .filter(|o| o.source == CGROUP_ATTACH)
+        .filter_map(|o| o.raw["cgroup"].as_str())
+        .collect();
+    if cgroups.is_empty() {
+        return None;
+    }
+    CGROUP_FILTERS.iter().find(|f| {
+        f.prog_type == prog_type
+            && (f.prog_names.is_empty() || f.prog_names.contains(&name))
+            && cgroups.iter().all(|c| (f.cgroups)(c))
+    })
 }
 
 // ── matching ──────────────────────────────────────────────────────────────
@@ -287,12 +397,20 @@ pub fn lookup(exe: Option<&str>, prog_name: Option<&str>) -> Option<&'static Cat
 /// Apply catalog matching to a hook that already has an owner assigned.
 /// Upgrades `Explained` or `Unexplained` → `Known` on a match, and sets
 /// `owner.vendor`. The kernel's own programs ([`KERNEL_PROGS`]) get an
-/// owner naming the kernel; `kernel_progs` is [`kernel_prog_counts`] over
+/// owner naming the kernel, and the cgroup filters systemd and container
+/// runtimes leave behind ([`CGROUP_FILTERS`]) one naming the tool;
+/// `kernel_progs` is [`kernel_prog_counts`] over
 /// the whole scan.
 pub fn apply_catalog(hook: &mut Hook, kernel_progs: &HashMap<&'static str, usize>) {
     if let Some(k) = kernel_prog_match(hook, kernel_progs) {
         hook.verdict = Verdict::Known;
         hook.owner.get_or_insert_with(Owner::default).vendor = Some(k.vendor.to_string());
+        return;
+    }
+    if let Some(f) = cgroup_filter_match(hook) {
+        hook.verdict = Verdict::Known;
+        hook.owner.get_or_insert_with(Owner::default).vendor = Some(f.vendor.to_string());
+        hook.props.insert("cgroup_filter".into(), f.name.into());
         return;
     }
     // Clone what we need so we don't borrow hook mutably and immutably.
@@ -308,7 +426,7 @@ pub fn apply_catalog(hook: &mut Hook, kernel_progs: &HashMap<&'static str, usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{HookClass, KernelRef, Observation, SourceGroup};
+    use crate::model::{Flag, HookClass, KernelRef, Observation, SourceGroup};
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -511,5 +629,102 @@ mod tests {
         let counts = kernel_prog_counts([&merged]);
         apply_catalog(&mut merged, &counts);
         assert_eq!(merged.verdict, Verdict::Unexplained);
+    }
+
+    #[test]
+    fn a_kernel_prog_pinned_elsewhere_is_not_the_kernels() {
+        let mut it = kernel_prog("dump_bpf_prog", "tracing", "bpf_iter_bpf_prog");
+        it.flags.clear();
+        it.observations.push(Observation {
+            source: "bpffs_pins".into(),
+            group: SourceGroup::C,
+            raw: json!({ "pin": "/sys/fs/bpf/progs.debug", "via_link": 1 }),
+        });
+        apply_alone(&mut it);
+        assert_eq!(it.verdict, Verdict::Known);
+
+        let mut h = kernel_prog("hid_tail_call", "tracing", "__hid_bpf_tail_call");
+        h.flags.clear();
+        h.observations.push(Observation {
+            source: "bpffs_pins".into(),
+            group: SourceGroup::C,
+            raw: json!({ "pin": "/sys/fs/bpf/keep" }),
+        });
+        apply_alone(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+    }
+
+    fn cgroup_prog(ty: &str, name: &str, cgroups: &[&str]) -> Hook {
+        let mut h = make_hook(HookClass::BpfProg, name, "", "");
+        h.owner = None;
+        h.flags.push(Flag::Orphan);
+        h.observations[0].raw = json!({ "id": 9, "name": name, "prog_type_name": ty });
+        for c in cgroups {
+            h.observations.push(Observation {
+                source: "bpf_cgroup_attach".into(),
+                group: SourceGroup::C,
+                raw: json!({ "cgroup": c, "prog_id": 9, "name": name }),
+            });
+        }
+        h
+    }
+
+    #[test]
+    fn systemd_and_runtime_cgroup_filters_are_known() {
+        let mut h = cgroup_prog(
+            "cgroup_skb",
+            "sd_fw_ingress",
+            &["/system.slice/systemd-journald.service", "/system.slice/systemd-logind.service"],
+        );
+        apply_alone(&mut h);
+        assert_eq!(h.verdict, Verdict::Known);
+        assert_eq!(h.owner.as_ref().unwrap().vendor.as_deref(), Some("systemd"));
+        assert_eq!(h.props["cgroup_filter"], "systemd IP firewall");
+
+        let mut h = cgroup_prog(
+            "cgroup_device",
+            "",
+            &["/kubepods.slice/kubepods-besteffort.slice/cri-containerd-0123.scope"],
+        );
+        apply_alone(&mut h);
+        assert_eq!(h.verdict, Verdict::Known);
+        assert_eq!(h.props["cgroup_filter"], "container runtime device filter");
+    }
+
+    #[test]
+    fn cgroup_filters_out_of_place_stay_unexplained() {
+        // Attached to the root cgroup as well as a unit
+        let mut h = cgroup_prog("cgroup_skb", "sd_fw_egress", &["/system.slice/a.service", "/"]);
+        apply_alone(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+        // systemd's name on another program type
+        let mut h = cgroup_prog("cgroup_sock", "sd_fw_egress", &["/system.slice/a.service"]);
+        apply_alone(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+        // Not attached to any cgroup
+        let mut h = cgroup_prog("cgroup_skb", "sd_fw_egress", &[]);
+        apply_alone(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+        // An unnamed device filter on a unit, not a container
+        let mut h = cgroup_prog("cgroup_device", "", &["/user.slice"]);
+        apply_alone(&mut h);
+        assert_eq!(h.verdict, Verdict::Unexplained);
+        // A process holds it
+        let mut h = cgroup_prog("cgroup_skb", "sd_fw_egress", &["/system.slice/a.service"]);
+        h.owner = Some(Owner { pids: vec![42], ..Default::default() });
+        apply_alone(&mut h);
+        assert!(!h.props.contains_key("cgroup_filter"));
+    }
+
+    #[test]
+    fn unit_and_container_cgroups() {
+        assert!(unit_cgroup("/system.slice/systemd-udevd.service/udev"));
+        assert!(unit_cgroup("/user.slice/user-1000.slice/session-2.scope"));
+        assert!(!unit_cgroup("/"));
+        assert!(!unit_cgroup("/hgn"));
+        assert!(container_cgroup("/system.slice/docker-0123abcd.scope"));
+        assert!(container_cgroup("/kubepods/burstable/pod1/0123"));
+        assert!(container_cgroup("/machine.slice/libpod-0123.scope/container"));
+        assert!(!container_cgroup("/system.slice/sshd.service"));
     }
 }

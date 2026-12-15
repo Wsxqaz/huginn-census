@@ -267,10 +267,17 @@ pub fn attribute_hook(hook: &mut Hook) {
 
 fn attribute_bpf(hook: &mut Hook) {
     let pids = pids_from_group_c(hook);
+    let pins = pins(hook);
+    if !pins.is_empty() {
+        hook.props.insert("pins".into(), serde_json::json!(pins));
+    }
 
     if pids.is_empty() {
-        // No live fd holder — orphaned prog or hidden via group-A filter.
-        hook.flags.push(Flag::Orphan);
+        // No live fd holder: orphaned, hidden via a group-A filter, or kept
+        // by a bpffs pin, which someone made on purpose and names.
+        if pins.is_empty() {
+            hook.flags.push(Flag::Orphan);
+        }
         hook.verdict = Verdict::Unexplained;
         return;
     }
@@ -417,6 +424,19 @@ fn pids_from_group_c(hook: &Hook) -> Vec<u32> {
         .collect()
 }
 
+/// The bpffs paths this hook is pinned at, its own or (for a program) its
+/// link's.
+fn pins(hook: &Hook) -> Vec<String> {
+    let mut pins: Vec<String> = hook
+        .observations
+        .iter()
+        .filter_map(|o| o.raw["pin"].as_str().map(str::to_string))
+        .collect();
+    pins.sort();
+    pins.dedup();
+    pins
+}
+
 /// Assign a verdict based on whether we found a package owner.
 /// Catalog upgrades Explained/Unexplained → Known (done in catalog.rs).
 fn pkg_verdict(owner: &Owner) -> Verdict {
@@ -459,6 +479,44 @@ mod tests {
         assert_eq!(hook.owner.and_then(|o| o.package).as_deref(), Some("linux-modules-test"));
         assert_eq!(hook.verdict, Verdict::Explained);
         assert!(asked.lock().unwrap().iter().any(|n| n == "lookup_test_mod"));
+    }
+
+    fn bpf_hook(raws: Vec<serde_json::Value>) -> Hook {
+        Hook {
+            id: "h0".into(),
+            class: HookClass::BpfProg,
+            kernel_ref: KernelRef::BpfProgTag("aabb".into()),
+            attach_point: None,
+            observations: raws
+                .into_iter()
+                .map(|raw| crate::model::Observation {
+                    source: "bpffs_pins".into(),
+                    group: SourceGroup::C,
+                    raw,
+                })
+                .collect(),
+            owner: None,
+            props: Default::default(),
+            verdict: Verdict::Unexplained,
+            flags: vec![],
+        }
+    }
+
+    #[test]
+    fn a_pinned_program_is_not_orphan() {
+        let mut h = bpf_hook(vec![
+            serde_json::json!({ "pin": "/sys/fs/bpf/b" }),
+            serde_json::json!({ "pin": "/sys/fs/bpf/a", "via_link": 3 }),
+        ]);
+        attribute_hook(&mut h);
+        assert!(!h.flags.contains(&Flag::Orphan));
+        assert_eq!(h.props["pins"], serde_json::json!(["/sys/fs/bpf/a", "/sys/fs/bpf/b"]));
+        assert_eq!(h.verdict, Verdict::Unexplained);
+
+        let mut h = bpf_hook(vec![]);
+        attribute_hook(&mut h);
+        assert!(h.flags.contains(&Flag::Orphan));
+        assert!(!h.props.contains_key("pins"));
     }
 
     #[test]
