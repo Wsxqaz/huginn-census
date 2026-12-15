@@ -5,9 +5,12 @@
 //! it was loaded from a memfd, and which package owns it.
 
 use std::fmt::Write as _;
+use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -56,14 +59,50 @@ pub fn exe_for_pid(pid: u32) -> Option<ExeInfo> {
     })
 }
 
+/// A file's identity as far as its content goes: a file rewritten in place
+/// or replaced changes its size, mtime or ctime (and a replacement its inode)
+type FileKey = (u64, u64, u64, i64, i64, i64, i64);
+
+/// Hashes are cached by [`FileKey`]: a census attributes every BPF program
+/// to the processes holding it, and nearly all of them are held by one
+/// process (the tool running huginn), so without the cache its executable,
+/// tens of MB, was read and hashed several times per program on every scan.
+const HASH_CACHE_MAX: usize = 4096;
+
+fn hash_cache() -> &'static Mutex<HashMap<FileKey, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<FileKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
 fn sha256_file(path: &str) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
+    let m = file.metadata().ok()?;
+    let key = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    if let Some(hex) = hash_cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return Some(hex);
+    }
+    // Streamed: the whole binary in memory was most of the cost after the
+    // hashing itself (page faults zeroing the buffer)
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
     let result = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in result {
         write!(hex, "{b:02x}").ok();
+    }
+    if let Ok(mut cache) = hash_cache().lock() {
+        if cache.len() >= HASH_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, hex.clone());
     }
     Some(hex)
 }
@@ -512,6 +551,27 @@ mod tests {
         assert_eq!(h.len(), 64);
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
         fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn sha256_is_cached_until_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("huginn_cache_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bin");
+        let p = path.to_str().unwrap();
+        fs::write(&path, b"hello world").unwrap();
+        let first = sha256_file(p).unwrap();
+        assert_eq!(first, "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9");
+        assert_eq!(sha256_file(p).unwrap(), first);
+        // Rewritten: new size and ctime, so hashed again
+        fs::write(&path, b"hello world, again").unwrap();
+        assert_ne!(sha256_file(p).unwrap(), first);
+        // Larger than the read buffer: the streamed hash covers all of it
+        let big: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &big).unwrap();
+        let want: String = Sha256::digest(&big).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(sha256_file(p).unwrap(), want);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
