@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
 const BPF_OBJ_GET: u32 = 7;
+const BPF_PROG_GET_NEXT_ID: u32 = 11;
 const BPF_PROG_GET_FD_BY_ID: u32 = 13;
 const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
 const BPF_PROG_QUERY: u32 = 16;
@@ -81,6 +82,35 @@ fn parse_prog_brief(info: &[u8; PROG_INFO_LEN]) -> ProgBrief {
         tag: info[8..16].iter().map(|b| format!("{b:02x}")).collect(),
         name: String::from_utf8_lossy(&name).into_owned(),
     }
+}
+
+/// The next program id after `start` in the program IDR.
+pub fn prog_next_id(start: u32) -> Result<u32, i32> {
+    // union bpf_attr's next id: start_id, next_id (out)
+    let mut attr = [0u8; 16];
+    attr[0..4].copy_from_slice(&start.to_ne_bytes());
+    bpf(BPF_PROG_GET_NEXT_ID, &mut attr)?;
+    Ok(u32::from_ne_bytes(attr[4..8].try_into().unwrap()))
+}
+
+/// The ids of the maps a program uses: `nr_map_ids` at 52 and `map_ids` at
+/// 56 of `struct bpf_prog_info`, asked once for the count and once for the
+/// ids.
+pub fn prog_map_ids(fd: &OwnedFd) -> Result<Vec<u32>, i32> {
+    let mut info = [0u8; PROG_INFO_LEN];
+    obj_info(fd, &mut info)?;
+    let n = u32::from_ne_bytes(info[52..56].try_into().unwrap()) as usize;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ids = vec![0u32; n.min(4096)];
+    let mut info = [0u8; PROG_INFO_LEN];
+    info[52..56].copy_from_slice(&(ids.len() as u32).to_ne_bytes());
+    info[56..64].copy_from_slice(&(ids.as_mut_ptr() as u64).to_ne_bytes());
+    obj_info(fd, &mut info)?;
+    let got = u32::from_ne_bytes(info[52..56].try_into().unwrap()) as usize;
+    ids.truncate(got.min(ids.len()));
+    Ok(ids)
 }
 
 /// `struct bpf_link_info` head: type, id, prog_id.

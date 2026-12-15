@@ -130,8 +130,18 @@ pub enum Flag {
     Unpatched(String),
     /// Registered and patched in, but the kernel never calls it: a BPF LSM
     /// program while the BPF LSM isn't one of the active LSMs, or while the
-    /// LSM hook tables hold no active bpf entry for its hook.
+    /// LSM hook tables hold no active bpf entry for its hook; a uprobe on a
+    /// file nothing maps or can map again; a cgroup program with no process
+    /// in its cgroup or below.
     Unreachable(String),
+    /// Attached to a cgroup, but for some of the processes it covers another
+    /// program attached below replaces it (`BPF_F_ALLOW_OVERRIDE`), so it
+    /// doesn't run for them.
+    Shadowed(String),
+    /// A process other than the program's owner, and not from the owner's
+    /// package, holds one of the program's maps, and can rewrite what the
+    /// program reads from it.
+    ForeignMapHolder(String),
 }
 
 /// A kernel hook with every observation of it and the conclusions drawn.

@@ -30,6 +30,7 @@ pub fn all() -> Vec<Box<dyn Collector>> {
         Box::new(bpf::perf_events::ProcPerfEvents),
         Box::new(bpf::cgroup_attach::BpfCgroupAttach),
         Box::new(bpf::pins::BpffsPins),
+        Box::new(bpf::map_holders::ProcBpfMapHolders),
         Box::new(kmem::sockets::KmemSocketFilters),
         Box::new(fanotify::ProcFanotify),
         Box::new(nfnetlink::NfnetlinkHooks),

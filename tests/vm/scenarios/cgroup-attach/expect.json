@@ -8,7 +8,7 @@
         "sources_include": ["bpf_cgroup_attach"],
         "sources_exclude": ["bpffs_pins", "proc_bpf_fdinfo"],
         "observations_include": [{"cgroup": "/hgn", "attach_type_name": "cgroup_inet_egress", "attach_flags": "multi"}],
-        "flags_include": ["orphan"],
+        "flags_include": ["orphan", "unreachable"],
         "verdict_in": ["unexplained"]
       }
     },

@@ -1,0 +1,22 @@
+{
+  "hooks": [
+    {
+      "desc": "the guard still attached, but replaced for the processes in escape/: Shadowed",
+      "match": {"class": "bpf_prog", "raw": {"name": "hgn_cgskb"}},
+      "expect": {
+        "sources_include": ["bpf_cgroup_attach"],
+        "observations_include": [{"cgroup": "/hgn-guard", "attach_flags": "override", "processes_below": 2, "runs_for": 1}],
+        "flags_include": ["shadowed"],
+        "flags_exclude": ["unreachable"]
+      }
+    },
+    {
+      "desc": "the override that replaces it runs for its own cgroup's process",
+      "match": {"class": "bpf_prog", "raw": {"name": "hgn_cgpass"}},
+      "expect": {
+        "observations_include": [{"cgroup": "/hgn-guard/escape", "processes_below": 1, "runs_for": 1}],
+        "flags_exclude": ["shadowed", "unreachable"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "hooks": [
+    {
+      "desc": "the program is owned by python, and its map is held by another executable: ForeignMapHolder",
+      "match": {"class": "bpf_prog", "raw": {"name": "hgn_mapprog"}},
+      "expect": {
+        "sources_include": ["proc_bpf_fdinfo", "proc_bpf_map_holders"],
+        "owner_exe_contains": "python3",
+        "flags_include": ["foreign_map_holder"]
+      }
+    }
+  ]
+}

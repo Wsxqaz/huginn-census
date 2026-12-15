@@ -119,6 +119,7 @@ host really is. See also `man ./dist/huginn.8`.
 | BPF programs, kprobes and uprobes on perf events | `proc_perf_events` | `BPF_TASK_FD_QUERY` on each `anon_inode:[perf_event]` fd | C |
 | BPF programs attached to cgroups | `bpf_cgroup_attach` | `BPF_PROG_QUERY` on every cgroup of the v2 tree | C |
 | BPF programs and links pinned in a bpffs | `bpffs_pins` | `BPF_OBJ_GET` on every file of every mounted bpffs | C |
+| processes holding BPF programs' maps | `proc_bpf_map_holders` | `anon_inode:bpf-map` fds in `/proc/*/fdinfo`, and each program's map ids | C |
 | ftrace / fentry trampolines | `tracefs_enabled_functions` | tracefs `enabled_functions` | E |
 | kprobes, uprobes, fprobes | `tracefs_dynamic_events` | tracefs `dynamic_events` | – |
 | uprobes of BPF links | `bpf_link_idr` | `perf_event` (6.6+) and `uprobe_multi` (6.8+) link info | A |
@@ -172,6 +173,22 @@ an attach point:
 All four are group C: a program or link they show and the IDR walk
 doesn't is `Inconsistent`, and the message names what showed it (`in a
 bpffs pin but not the bpf prog IDR`).
+
+**Hooks defeated without being detached.** A hook can stay attached,
+listed and patched in, and still not do its job:
+- **Shadowed cgroup programs.** A program attached to a cgroup with
+  `BPF_F_ALLOW_OVERRIDE` is replaced, for any cgroup below, by whatever that
+  cgroup attaches itself. `bpf_cgroup_attach` asks each cgroup with
+  processes which programs run for it (`BPF_F_QUERY_EFFECTIVE`), and
+  records for each attachment how many of the cgroups it covers run it
+  (`processes_below`, `runs_for`). One replaced for some of them is
+  `Shadowed`, naming where and what runs instead; one with no process in its
+  cgroup or below is `Unreachable`.
+- **Foreign map holders.** A program's maps hold its configuration, and
+  whoever holds a map fd can rewrite it: turn a filter off, empty an
+  allowlist. `proc_bpf_map_holders` finds every process holding a map of a
+  program. A holder that isn't the program's owner, runs another
+  executable, and isn't from the owner's package is `ForeignMapHolder`.
 
 **Cgroup filters with no holder.** systemd and container runtimes attach a
 filter and close it. Such a program is `Known` when its type and name are
@@ -381,7 +398,12 @@ Flags add detail:
 - `Unreachable`: the hook is registered and patched in, but the kernel never
   calls it: a BPF LSM program while the BPF LSM isn't active, or while the
   LSM hook tables hold no callable bpf entry for its hook; a uprobe on a file
-  that was deleted or replaced, which no process still maps.
+  that was deleted or replaced, which no process still maps; a cgroup program
+  with no process in its cgroup or below.
+- `Shadowed`: a cgroup program that an override attached below replaces for
+  some of the processes it covers.
+- `ForeignMapHolder`: a process other than the owner, running another
+  executable from no shared package, holds one of the program's maps.
 
 ## Building
 
