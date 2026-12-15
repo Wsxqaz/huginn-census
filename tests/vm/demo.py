@@ -14,10 +14,16 @@ Each demo is written as an asciinema v2 .cast under tests/vm/demo/, with the
 flagged lines and the reason highlighted. If `agg` is on PATH, each .cast is
 also rendered to a .gif.
 
+A demo can also pick the scan lines to show (`show`, a substring; default
+"Inconsistent"), and with `--baseline BINARY` show what an older huginn
+reports for the same hooks first (`baseline_show`), for a before-and-after.
+With `--mp4`, each GIF is also encoded as an H.264 MP4 master.
+
 Usage:
     tests/vm/demo.py                 # every detection scenario
     tests/vm/demo.py -s kmod-hidden  # one scenario
     tests/vm/demo.py --no-gif
+    tests/vm/demo.py -s lsm-bpf --baseline /path/to/old/huginn --mp4
 """
 
 import argparse
@@ -111,6 +117,20 @@ DEMOS = {
             ("sysfs shows no livepatch", "ls /sys/kernel/livepatch/ 2>/dev/null | grep . || echo '(empty)'"),
         ],
         "focus": "Livepatch",
+    },
+    "lsm-bpf": {
+        "distro": "ubuntu2404",
+        "caption": "A BPF LSM program on a kernel with the BPF LSM built in but not switched on",
+        "blind": [
+            ("bpftool says the program is attached", "bpftool link show | grep -A1 lsm_mac"),
+            ("and ftrace has its trampoline patched in", "grep bpf_lsm_file_open /sys/kernel/tracing/enabled_functions"),
+            ("but bpf isn't an active LSM, so nothing calls it", "cat /sys/kernel/security/lsm; echo"),
+        ],
+        "baseline_caption": "huginn before this change: attached, patched, no warning",
+        "baseline_show": ["BpfLink", "hgn_lsm"],
+        "show": ["warning:", "Unreachable"],
+        "flag": "Unreachable",
+        "focus": "BpfLink",
     },
     "inline-hook": {
         "distro": "fedora44",
@@ -208,7 +228,7 @@ def color_scan(lines: list[str]) -> str:
     for ln in lines:
         if ln.startswith("host ") or ln.endswith(" hooks"):
             out.append(BOLD + ln + RESET)
-        elif "Inconsistent" in ln:
+        elif "Inconsistent" in ln or "Unreachable" in ln or ln.startswith("warning:"):
             out.append(RED + ln + RESET)
         else:
             out.append(ln)
@@ -218,7 +238,9 @@ def color_scan(lines: list[str]) -> str:
 def color_explain(text: str) -> str:
     out = []
     for ln in text.splitlines():
-        if ln.startswith("verdict:") and "Inconsistent" in ln:
+        if "Unreachable" in ln:
+            out.append(RED + ln + RESET)
+        elif ln.startswith("verdict:") and "Inconsistent" in ln:
             out.append(ln.replace("Inconsistent", RED + "Inconsistent" + RESET))
         elif ln.lstrip().startswith("because:"):
             out.append(YELLOW + ln + RESET)
@@ -229,6 +251,10 @@ def color_explain(text: str) -> str:
         else:
             out.append(ln)
     return "\n".join(out)
+
+
+def picked(lines: list[str], wanted: list[str]) -> list[str]:
+    return [l for l in lines if any(w in l for w in wanted)]
 
 
 def record(scenario: str, spec: dict, stage: Path) -> Path:
@@ -257,12 +283,19 @@ def record(scenario: str, spec: dict, stage: Path) -> Path:
         blind = [(cap, cmd, guest.ssh(f"cd /opt/huginn-test && sudo {cmd}", check=False).stdout.rstrip())
                  for cap, cmd in spec["blind"]]
 
+        baseline = None
+        if (stage / "huginn-baseline").exists() and "baseline_show" in spec:
+            old = guest.ssh("sudo /opt/huginn-test/huginn-baseline scan").stdout.splitlines()
+            baseline = [l for l in old if l.startswith("host ") or l.endswith(" hooks")
+                        or l.startswith("warning:")] + picked(old, spec["baseline_show"])
         pretty = guest.ssh("sudo /opt/huginn-test/huginn scan").stdout
         guest.ssh("sudo /opt/huginn-test/huginn scan --json > /tmp/r.json")
         host_line = next((l for l in pretty.splitlines() if l.startswith("host ")), "")
         count_line = next((l for l in pretty.splitlines() if l.endswith(" hooks")), "")
-        inconsistent = [l for l in pretty.splitlines() if "Inconsistent" in l]
-        hit = next((l for l in inconsistent if spec["focus"] in l), inconsistent[0])
+        inconsistent = picked(pretty.splitlines(), spec.get("show", ["Inconsistent"]))
+        inconsistent = [l for l in inconsistent if l != host_line]
+        hit = next((l for l in inconsistent if spec["focus"] in l and not l.startswith("warning:")),
+                   inconsistent[0])
         hook_id = hit.split()[0]
         explain = guest.ssh(
             f"sudo /opt/huginn-test/huginn explain {hook_id} /tmp/r.json | grep -v '^    '"
@@ -308,9 +341,23 @@ def record(scenario: str, spec: dict, stage: Path) -> Path:
     cast.pause(0.5)
     cast.line()
 
-    cast.line(f"{DIM}# huginn reconciles every source and flags what disagrees{RESET}")
+    if baseline is not None:
+        cast.line(f"{DIM}# {spec['baseline_caption']}{RESET}")
+        cast.prompt()
+        cast.typed(f"sudo huginn-old scan | grep -E '{'|'.join(spec['baseline_show'])}'")
+        cast.pause(0.3)
+        cast.output("\n".join(baseline))
+        cast.pause(1.2)
+        cast.line()
+
+    show = spec.get("show", ["Inconsistent"])
+    if "flag" in spec:
+        cast.line(f"{DIM}# huginn now checks the hook can be called, not only that it is attached{RESET}")
+    else:
+        cast.line(f"{DIM}# huginn reconciles every source and flags what disagrees{RESET}")
     cast.prompt()
-    cast.typed("sudo huginn scan | grep Inconsistent")
+    cast.typed(f"sudo huginn scan | grep {show[0]}" if len(show) == 1
+               else f"sudo huginn scan | grep -E '{'|'.join(show)}'")
     cast.pause(0.3)
     cast.output(color_scan([host_line, count_line, *inconsistent]))
     cast.pause(0.9)
@@ -337,17 +384,30 @@ def render_gif(cast: Path) -> bool:
     return True
 
 
+def render_mp4(cast: Path) -> Path:
+    """The GIF as an H.264 MP4 master at its native size."""
+    gif, mp4 = cast.with_suffix(".gif"), cast.with_suffix(".mp4")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(gif),
+                    "-movflags", "+faststart", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+                    "-crf", "17", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", str(mp4)], check=True)
+    return mp4
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-s", "--scenario", action="append", choices=sorted(DEMOS))
     ap.add_argument("--no-gif", action="store_true")
+    ap.add_argument("--mp4", action="store_true", help="also encode each GIF as an MP4 master")
+    ap.add_argument("--baseline", type=Path, help="an older huginn binary to show first")
     args = ap.parse_args()
     scenarios = args.scenario or list(DEMOS)
 
     OUT.mkdir(exist_ok=True)
     stage = OUT / ".stage"
     run.build_stage(stage)
+    if args.baseline:
+        shutil.copy2(args.baseline, stage / "huginn-baseline")
     for distro in {DEMOS[s]["distro"] for s in scenarios}:
         run.golden_image(distro)
 
@@ -355,6 +415,8 @@ def main() -> int:
         run.log(f"recording {scenario} ({DEMOS[scenario]['distro']})")
         cast = record(scenario, DEMOS[scenario], stage)
         gif = (not args.no_gif) and render_gif(cast)
+        if gif and args.mp4:
+            run.log(f"  wrote {render_mp4(cast).name}")
         run.log(f"  wrote {cast.relative_to(run.HERE)}"
                 + (f" and {cast.with_suffix('.gif').name}" if gif else ""))
     shutil.rmtree(stage, ignore_errors=True)

@@ -51,6 +51,17 @@ DISTROS = {
         "provision": "sudo dnf install -y kernel-devel-$(uname -r)",
         "allowed_skips": {"nfnetlink_hooks": "nfnetlink_hook module not loaded"},
     },
+    # Stock Ubuntu builds the BPF LSM in but leaves it out of lsm=. Only the
+    # scenarios listed run here so far.
+    "ubuntu2404": {
+        "url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
+        "sums": "https://cloud-images.ubuntu.com/noble/current/SHA256SUMS",
+        "algo": "sha256",
+        "packages": ["bpftrace", "python3", "gcc", "make", "linux-tools-common"],
+        "provision": "sudo apt-get install -y linux-headers-$(uname -r) linux-tools-$(uname -r)",
+        "allowed_skips": {"nfnetlink_hooks": "nfnetlink_hook module not loaded"},
+        "scenarios": ["clean-boot", "lsm-bpf"],
+    },
 }
 
 # Every collector that should run as root on a stock distro kernel.
@@ -457,7 +468,8 @@ def main() -> int:
 
     def wanted(distro: str, scenario: str) -> bool:
         only = json.loads((HERE / "scenarios" / scenario / "expect.json").read_text()).get("only_distros")
-        return only is None or distro in only
+        listed = DISTROS[distro].get("scenarios")
+        return (only is None or distro in only) and (listed is None or scenario in listed)
 
     jobs = [(d, s) for d in distros for s in scenarios if wanted(d, s)]
     log(f"running {len(jobs)} scenario(s), {args.jobs} at a time; output in {outdir}")

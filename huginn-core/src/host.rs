@@ -47,7 +47,18 @@ pub fn host_info() -> HostInfo {
         lockdown: read_trimmed("/sys/kernel/security/lockdown").and_then(|s| parse_lockdown(&s)),
         ftrace_enabled: read_switch("/proc/sys/kernel/ftrace_enabled"),
         kprobes_enabled: read_switch("/sys/kernel/debug/kprobes/enabled"),
+        active_lsms: read_trimmed("/sys/kernel/security/lsm").map(|s| parse_lsms(&s)),
     }
+}
+
+/// `/sys/kernel/security/lsm` is a comma-separated list, e.g.
+/// `lockdown,capability,yama,apparmor`.
+fn parse_lsms(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -71,6 +82,25 @@ mod tests {
             Some("none")
         );
         assert_eq!(parse_lockdown("garbage"), None);
+    }
+
+    #[test]
+    fn active_lsms_are_comma_separated() {
+        assert_eq!(
+            parse_lsms("lockdown,capability,yama,apparmor\n"),
+            vec!["lockdown", "capability", "yama", "apparmor"]
+        );
+        let host = HostInfo {
+            active_lsms: Some(parse_lsms("lockdown,capability,apparmor")),
+            ..Default::default()
+        };
+        assert_eq!(host.bpf_lsm_active(), Some(false));
+        let host = HostInfo {
+            active_lsms: Some(parse_lsms("lockdown,capability,selinux,bpf")),
+            ..Default::default()
+        };
+        assert_eq!(host.bpf_lsm_active(), Some(true));
+        assert_eq!(HostInfo::default().bpf_lsm_active(), None);
     }
 
     #[test]

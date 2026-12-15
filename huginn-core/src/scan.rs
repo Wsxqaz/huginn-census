@@ -112,6 +112,7 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
     inconsistency::fold_bpf_subprogs(&mut hooks);
 
     // ── attribution and verdict pass ────────────────────────────────────
+    let bpf_lsm_slots = inconsistency::bpf_lsm_slots(hooks.values(), &ran_sources);
     let meta = ScanMeta {
         ran_groups,
         groups_with_obs,
@@ -123,6 +124,10 @@ pub fn scan(collectors: &[Box<dyn Collector>], host: HostInfo) -> Report {
         ftrace_enabled: host.ftrace_enabled,
         kprobes_enabled: host.kprobes_enabled,
         rereads,
+        active_lsms: host.active_lsms.clone(),
+        bpf_lsm_slots,
+        lsm_progs: inconsistency::lsm_progs(hooks.values()),
+        lsm_linked: inconsistency::lsm_linked(hooks.values()),
     };
     for hook in hooks.values_mut() {
         attribution::attribute_hook(hook);

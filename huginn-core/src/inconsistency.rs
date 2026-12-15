@@ -137,6 +137,21 @@
 //!   `enabled_functions` doesn't list.
 //! - with `ftrace_enabled=0`, an enabled `ftrace_ops` whose functions
 //!   `enabled_functions` doesn't list is unpatched rather than `Inconsistent`.
+//!
+//! # Unreachable BPF LSM programs
+//! A BPF LSM program runs through a trampoline on `bpf_lsm_<hook>`, which
+//! `security_<hook>()` calls only if the BPF LSM registered at boot. A kernel
+//! can have the BPF LSM built in without `bpf` in the `lsm=` list (stock
+//! Ubuntu): the program loads, attaches, and its trampoline is patched in,
+//! but nothing calls it. An LSM link (`lsm_mac`, `lsm_cgroup`), and the
+//! program it attaches, get `Flag::Unreachable` when:
+//! - `/sys/kernel/security/lsm` doesn't list `bpf`, or
+//! - `kmem_lsm` ran and the LSM hook tables hold no bpf entry for its hook,
+//!   or the bpf slot's static key is off.
+//!
+//! The two views of whether the BPF LSM is registered are also compared:
+//! `lsm:bpf` slots in kernel memory while `/sys/kernel/security/lsm` doesn't
+//! list `bpf` → `Inconsistent`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -168,6 +183,16 @@ pub struct ScanMeta {
     pub kprobes_enabled: Option<bool>,
     /// Second reads of the [`VIEW_SETS`] whose views disagreed in this scan.
     pub rereads: HashMap<HookClass, Reread>,
+    /// Active LSMs from `/sys/kernel/security/lsm`, if it could be read.
+    pub active_lsms: Option<Vec<String>>,
+    /// LSM hooks the bpf LSM holds in the kernel's hook tables, and whether
+    /// each can be called (its static key on; always on before 6.12).
+    /// `None` when `kmem_lsm` didn't run.
+    pub bpf_lsm_slots: Option<HashMap<String, bool>>,
+    /// BPF LSM programs by id, with the LSM hook each attaches to.
+    pub lsm_progs: HashMap<u64, String>,
+    /// IDs of programs an LSM link (`lsm_mac`, `lsm_cgroup`) attaches.
+    pub lsm_linked: HashSet<u64>,
 }
 
 /// One more read of a class's views, taken after the scan's.
@@ -249,6 +274,69 @@ pub fn progs_on_progs<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> HashSet<
         .collect()
 }
 
+/// BPF LSM programs by id, and the LSM hook each attaches to (`file_open`
+/// for `bpf_lsm_file_open`).
+pub fn lsm_progs<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> HashMap<u64, String> {
+    hooks
+        .into_iter()
+        .flat_map(|h| &h.observations)
+        .filter(|o| o.source == PROG_IDR)
+        .filter(|o| o.raw.get("prog_type_name").and_then(|t| t.as_str()) == Some("lsm"))
+        .filter_map(|o| {
+            let id = o.raw.get("id")?.as_u64()?;
+            let func = o.raw.get("attach_func")?.as_str()?;
+            Some((id, func.strip_prefix("bpf_lsm_").unwrap_or(func).to_string()))
+        })
+        .collect()
+}
+
+const LSM_ATTACH_TYPES: &[&str] = &["lsm_mac", "lsm_cgroup"];
+
+fn is_lsm_link(raw: &serde_json::Value) -> bool {
+    raw.get("attach_type_name")
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| LSM_ATTACH_TYPES.contains(&t))
+}
+
+/// IDs of programs an LSM link attaches.
+pub fn lsm_linked<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> HashSet<u64> {
+    hooks
+        .into_iter()
+        .flat_map(|h| &h.observations)
+        .filter(|o| o.source == LINK_IDR && is_lsm_link(&o.raw))
+        .filter_map(|o| o.raw.get("prog_id")?.as_u64())
+        .collect()
+}
+
+/// The hooks the bpf LSM holds in kernel memory, from `kmem_lsm`'s `lsm:bpf`
+/// observation; `None` if `kmem_lsm` didn't run. A slot can be called unless
+/// its static key is off.
+pub fn bpf_lsm_slots<'a>(
+    hooks: impl IntoIterator<Item = &'a Hook>,
+    ran_sources: &HashSet<String>,
+) -> Option<HashMap<String, bool>> {
+    if !ran_sources.contains(LSM) {
+        return None;
+    }
+    let mut slots = HashMap::new();
+    for o in hooks
+        .into_iter()
+        .filter(|h| h.kernel_ref == KernelRef::Other("lsm:bpf".into()))
+        .flat_map(|h| &h.observations)
+        .filter(|o| o.source == LSM)
+    {
+        for s in o.raw.get("slots").and_then(|v| v.as_array()).into_iter().flatten() {
+            let Some(hook) = s.get("hook").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let callable = s.get("active").and_then(|v| v.as_bool()) != Some(false);
+            let e = slots.entry(hook.to_string()).or_insert(false);
+            *e |= callable;
+        }
+    }
+    Some(slots)
+}
+
 /// True if an enabled ftrace_ops patches every function. Computed over all hooks
 /// before the per-hook checks.
 pub fn ftrace_patches_all<'a>(hooks: impl IntoIterator<Item = &'a Hook>) -> bool {
@@ -328,7 +416,11 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
         check_bpf_visibility(hook, meta);
     }
     match hook.class {
-        HookClass::BpfLink => check_trampoline(hook, meta),
+        HookClass::BpfLink => {
+            check_trampoline(hook, meta);
+            check_lsm_reachable(hook, meta);
+        }
+        HookClass::BpfProg => check_lsm_reachable(hook, meta),
         HookClass::Kprobe => {
             check_kprobe_armed(hook, meta);
             check_kprobe_table(hook, meta);
@@ -390,6 +482,7 @@ pub fn check_hook(hook: &mut Hook, meta: &ScanMeta) {
         }
         HookClass::Lsm => {
             check_lsm_slots(hook);
+            check_bpf_lsm_views(hook, meta);
             check_code(
                 hook,
                 LSM,
@@ -790,6 +883,100 @@ fn check_trampoline(hook: &mut Hook, meta: &ScanMeta) {
     }
 }
 
+/// The LSM hooks this BPF link or program attaches to through the BPF LSM.
+fn lsm_hooks_of(hook: &Hook, meta: &ScanMeta) -> Vec<String> {
+    let mut out: Vec<String> = match hook.class {
+        HookClass::BpfLink => hook
+            .observations
+            .iter()
+            .filter(|o| o.source == LINK_IDR && is_lsm_link(&o.raw))
+            .map(|o| {
+                o.raw
+                    .get("prog_id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|id| meta.lsm_progs.get(&id).cloned())
+                    .unwrap_or_else(|| "?".into())
+            })
+            .collect(),
+        HookClass::BpfProg => hook
+            .observations
+            .iter()
+            .filter(|o| o.source == PROG_IDR)
+            .filter_map(|o| o.raw.get("id")?.as_u64())
+            .filter(|id| meta.lsm_linked.contains(id))
+            .filter_map(|id| meta.lsm_progs.get(&id).cloned())
+            .collect(),
+        _ => Vec::new(),
+    };
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn mark_unreachable(hook: &mut Hook, why: String) {
+    if !hook.flags.iter().any(|f| matches!(f, Flag::Unreachable(_))) {
+        hook.flags.push(Flag::Unreachable(why));
+    }
+}
+
+/// A BPF LSM program is called only if the BPF LSM registered at boot and
+/// holds a callable slot for its hook.
+fn check_lsm_reachable(hook: &mut Hook, meta: &ScanMeta) {
+    let lsm_hooks = lsm_hooks_of(hook, meta);
+    if lsm_hooks.is_empty() {
+        return;
+    }
+    if let Some(active) = &meta.active_lsms {
+        if !active.iter().any(|m| m == "bpf") {
+            mark_unreachable(
+                hook,
+                format!(
+                    "the BPF LSM isn't active (active LSMs: {}), so security_{}() never calls bpf_lsm_{}",
+                    active.join(","),
+                    lsm_hooks[0],
+                    lsm_hooks[0],
+                ),
+            );
+            return;
+        }
+    }
+    let Some(slots) = &meta.bpf_lsm_slots else {
+        return;
+    };
+    let mut why = Vec::new();
+    for h in lsm_hooks.iter().filter(|h| *h != "?") {
+        match slots.get(h) {
+            None => why.push(format!("the LSM hook tables hold no bpf entry for {h}")),
+            Some(false) => why.push(format!("the bpf slot for {h} is switched off")),
+            Some(true) => {}
+        }
+    }
+    if !why.is_empty() {
+        mark_unreachable(hook, why.join("; "));
+    }
+}
+
+/// `lsm:bpf` slots in kernel memory while `/sys/kernel/security/lsm` doesn't
+/// list `bpf`: one of the two views was changed.
+fn check_bpf_lsm_views(hook: &mut Hook, meta: &ScanMeta) {
+    if hook.kernel_ref != KernelRef::Other("lsm:bpf".into()) {
+        return;
+    }
+    let Some(active) = &meta.active_lsms else {
+        return;
+    };
+    if active.iter().any(|m| m == "bpf") || !hook.observations.iter().any(|o| o.source == LSM) {
+        return;
+    }
+    mark_inconsistent(
+        hook,
+        format!(
+            "bpf holds LSM hook slots in kernel memory, but /sys/kernel/security/lsm lists only {}",
+            active.join(",")
+        ),
+    );
+}
+
 /// A kprobe runs only while kprobes are armed and, for an `[FTRACE]` probe,
 /// while ftrace patches its function.
 fn check_kprobe_armed(hook: &mut Hook, meta: &ScanMeta) {
@@ -937,6 +1124,10 @@ mod tests {
             ftrace_enabled: None,
             kprobes_enabled: None,
             rereads: HashMap::new(),
+            active_lsms: None,
+            bpf_lsm_slots: None,
+            lsm_progs: HashMap::new(),
+            lsm_linked: HashSet::new(),
         }
     }
 
@@ -1856,6 +2047,118 @@ mod tests {
             Flag::Unpatched(why) => Some(why.as_str()),
             _ => None,
         })
+    }
+
+    fn unreachable(h: &crate::model::Hook) -> Option<&str> {
+        h.flags.iter().find_map(|f| match f {
+            Flag::Unreachable(why) => Some(why.as_str()),
+            _ => None,
+        })
+    }
+
+    fn lsm_prog(id: u64, func: &str) -> (&'static str, serde_json::Value) {
+        (
+            PROG_IDR,
+            json!({"id": id, "prog_type_name": "lsm", "attach_func": func}),
+        )
+    }
+
+    /// Prog 31 on file_open, attached by the link `tracing_link` builds.
+    fn lsm_meta(active: Option<&str>, slots: Option<&[(&str, bool)]>) -> ScanMeta {
+        let mut m = all_meta();
+        m.trampolines.insert(6442527655);
+        m.active_lsms = active.map(|a| a.split(',').map(str::to_string).collect());
+        m.bpf_lsm_slots =
+            slots.map(|s| s.iter().map(|(h, on)| (h.to_string(), *on)).collect());
+        let prog = hook_of(HookClass::BpfProg, &[lsm_prog(31, "bpf_lsm_file_open")]);
+        let link = hook_of(HookClass::BpfLink, &[tracing_link(1, 76711)]);
+        m.lsm_progs = lsm_progs([&prog, &link]);
+        m.lsm_linked = lsm_linked([&prog, &link]);
+        m
+    }
+
+    #[test]
+    fn lsm_link_is_unreachable_without_the_bpf_lsm() {
+        // Stock Ubuntu: the BPF LSM is built in but not in lsm=
+        let m = lsm_meta(Some("lockdown,capability,landlock,yama,apparmor"), None);
+        let mut link = hook_of(HookClass::BpfLink, &[tracing_link(1, 76711)]);
+        check_hook(&mut link, &m);
+        assert_eq!(unpatched(&link), None, "its trampoline is patched in");
+        assert_eq!(
+            unreachable(&link),
+            Some("the BPF LSM isn't active (active LSMs: lockdown,capability,landlock,yama,apparmor), so security_file_open() never calls bpf_lsm_file_open")
+        );
+        assert_ne!(link.verdict, Verdict::Inconsistent);
+        let mut prog = hook_of(HookClass::BpfProg, &[lsm_prog(31, "bpf_lsm_file_open")]);
+        check_hook(&mut prog, &m);
+        assert!(unreachable(&prog).is_some());
+    }
+
+    #[test]
+    fn lsm_link_with_the_bpf_lsm_active_is_reachable() {
+        let m = lsm_meta(Some("lockdown,capability,selinux,bpf"), Some(&[("file_open", true)]));
+        let mut link = hook_of(HookClass::BpfLink, &[tracing_link(1, 76711)]);
+        check_hook(&mut link, &m);
+        assert_eq!(unreachable(&link), None);
+        // Unread list and no kernel memory: nothing to say
+        let mut link = hook_of(HookClass::BpfLink, &[tracing_link(1, 76711)]);
+        check_hook(&mut link, &lsm_meta(None, None));
+        assert_eq!(unreachable(&link), None);
+    }
+
+    #[test]
+    fn lsm_link_needs_a_callable_bpf_slot_for_its_hook() {
+        let m = lsm_meta(Some("capability,bpf"), Some(&[("file_open", false)]));
+        let mut link = hook_of(HookClass::BpfLink, &[tracing_link(1, 76711)]);
+        check_hook(&mut link, &m);
+        assert_eq!(unreachable(&link), Some("the bpf slot for file_open is switched off"));
+        let m = lsm_meta(Some("capability,bpf"), Some(&[("bprm_check_security", true)]));
+        let mut link = hook_of(HookClass::BpfLink, &[tracing_link(1, 76711)]);
+        check_hook(&mut link, &m);
+        assert_eq!(
+            unreachable(&link),
+            Some("the LSM hook tables hold no bpf entry for file_open")
+        );
+    }
+
+    #[test]
+    fn unlinked_or_non_lsm_programs_are_not_checked() {
+        let mut m = lsm_meta(Some("capability,apparmor"), None);
+        m.lsm_linked.clear();
+        let mut prog = hook_of(HookClass::BpfProg, &[lsm_prog(31, "bpf_lsm_file_open")]);
+        check_hook(&mut prog, &m);
+        assert_eq!(unreachable(&prog), None, "loaded but never attached");
+        let fentry = (
+            LINK_IDR,
+            json!({"id": 5, "link_type_name": "tracing", "prog_id": 40,
+                   "attach_type_name": "trace_fentry", "target_obj_id": 1, "target_btf_id": 76711}),
+        );
+        let mut link = hook_of(HookClass::BpfLink, &[fentry]);
+        check_hook(&mut link, &m);
+        assert_eq!(unreachable(&link), None);
+    }
+
+    #[test]
+    fn bpf_slots_in_memory_must_match_the_active_list() {
+        let mut m = lsm_meta(Some("capability,apparmor"), Some(&[("file_open", true)]));
+        m.ran_sources.insert(LSM.into());
+        let mut h = hook_of(
+            HookClass::Lsm,
+            &[(LSM, json!({"lsm": "bpf", "slots": [{"hook": "file_open", "active": true}]}))],
+        );
+        h.kernel_ref = KernelRef::Other("lsm:bpf".into());
+        check_hook(&mut h, &m);
+        assert_eq!(h.verdict, Verdict::Inconsistent);
+        assert_eq!(
+            bpf_lsm_slots([&h], &m.ran_sources),
+            Some(HashMap::from([("file_open".to_string(), true)]))
+        );
+        m.active_lsms = Some(vec!["capability".into(), "bpf".into()]);
+        let mut h2 = h.clone();
+        h2.verdict = Verdict::Unexplained;
+        h2.props.clear();
+        check_hook(&mut h2, &m);
+        assert_ne!(h2.verdict, Verdict::Inconsistent);
     }
 
     #[test]

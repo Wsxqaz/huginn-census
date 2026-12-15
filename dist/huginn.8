@@ -115,6 +115,11 @@ The hook is registered but its attach site is not patched into kernel code,
 so it does not run: \fBkernel.ftrace_enabled\fR or \fBkprobes/enabled\fR is
 0, or \fBenabled_functions\fR does not list the BPF trampoline of a tracing
 link or the function of an ftrace-based kprobe.  The detail names which.
+.TP
+.B Unreachable
+The hook is registered and patched in, but the kernel never calls it: a BPF
+LSM program while \fB/sys/kernel/security/lsm\fR does not list \fBbpf\fR, or
+while the LSM hook tables hold no callable bpf entry for its hook.
 .SH SOURCE GROUPS
 huginn reads from five independent kernel structures.  A hook visible in some
 but not all of the groups that ran is flagged \fBInconsistent\fR.

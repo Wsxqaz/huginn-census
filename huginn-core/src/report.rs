@@ -17,6 +17,11 @@ pub struct HostInfo {
     /// debugfs `kprobes/enabled`. Off, every kprobe is disarmed, though
     /// `kprobes/list` still lists it. `None` if unreadable.
     pub kprobes_enabled: Option<bool>,
+    /// The active LSMs, in call order, from `/sys/kernel/security/lsm`. A
+    /// kernel can have the BPF LSM built in without `bpf` on this list; its
+    /// programs then attach but are never called. `None` if unreadable.
+    #[serde(default)]
+    pub active_lsms: Option<Vec<String>>,
 }
 
 impl HostInfo {
@@ -32,6 +37,45 @@ impl HostInfo {
             off.push("kprobes/enabled=0");
         }
         off
+    }
+
+    /// Whether `bpf` is among the active LSMs; `None` if the list couldn't be read.
+    pub fn bpf_lsm_active(&self) -> Option<bool> {
+        self.active_lsms
+            .as_ref()
+            .map(|l| l.iter().any(|m| m == "bpf"))
+    }
+}
+
+impl Report {
+    /// Warnings about the whole host, beyond the hooks: kill switches that are
+    /// off, and BPF LSM programs attached while the BPF LSM isn't active.
+    pub fn host_warnings(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .host
+            .hooks_switched_off()
+            .into_iter()
+            .map(|s| format!("{s}: registered hooks are not patched in and do not run"))
+            .collect();
+        if self.host.bpf_lsm_active() == Some(false) {
+            let n = self
+                .hooks
+                .iter()
+                .filter(|h| h.class == crate::model::HookClass::BpfLink)
+                .filter(|h| {
+                    h.flags
+                        .iter()
+                        .any(|f| matches!(f, crate::model::Flag::Unreachable(_)))
+                })
+                .count();
+            if n > 0 {
+                let lsms = self.host.active_lsms.as_deref().unwrap_or_default().join(",");
+                out.push(format!(
+                    "the BPF LSM is not active (lsm={lsms}): {n} BPF LSM link(s) are attached but the kernel never calls them"
+                ));
+            }
+        }
+        out
     }
 }
 
