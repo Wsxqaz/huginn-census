@@ -121,7 +121,8 @@ link or the function of an ftrace-based kprobe.  The detail names which.
 .B Unreachable
 The hook is registered and patched in, but the kernel never calls it: a BPF
 LSM program while \fB/sys/kernel/security/lsm\fR does not list \fBbpf\fR, or
-while the LSM hook tables hold no callable bpf entry for its hook.
+while the LSM hook tables hold no callable bpf entry for its hook; or a
+uprobe on a file that was deleted or replaced, which no process still maps.
 .SH SOURCE GROUPS
 huginn reads from five independent kernel structures.  A hook visible in some
 but not all of the groups that ran is flagged \fBInconsistent\fR.

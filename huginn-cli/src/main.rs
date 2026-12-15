@@ -137,6 +137,13 @@ fn print_summary(report: &Report) {
             hook.id, hook.class, hook.kernel_ref, hook.verdict, owner_str, flag_str
         );
     }
+    let sensitive = sensitive_uprobes(report);
+    if !sensitive.is_empty() {
+        println!("uprobes on functions that see secrets:");
+        for line in sensitive {
+            println!("  {line}");
+        }
+    }
     if !report.skipped.is_empty() {
         println!("{} checks skipped:", report.skipped.len());
         for s in &report.skipped {
@@ -146,6 +153,34 @@ fn print_summary(report: &Report) {
             println!("  {}{part}: {reason}", s.collector);
         }
     }
+}
+
+/// One line per uprobe on a function that sees TLS plaintext, credentials
+/// or a shell's input: hook, what it sees, the function, the file, the
+/// owner. Unreachable ones are left out: nothing hits them, so they see
+/// nothing.
+fn sensitive_uprobes(report: &Report) -> Vec<String> {
+    report
+        .hooks
+        .iter()
+        .filter(|h| h.class == huginn_core::HookClass::Uprobe)
+        .filter(|h| !h.flags.iter().any(|f| matches!(f, huginn_core::Flag::Unreachable(_))))
+        .filter_map(|h| {
+            let what = h.props.get("capability")?.as_str()?;
+            let prop = |k: &str| h.props.get(k).and_then(|v| v.as_str()).unwrap_or("?");
+            let owner = h
+                .owner
+                .as_ref()
+                .and_then(|o| o.vendor.as_deref().or(o.package.as_deref()).or(o.exe.as_deref()))
+                .unwrap_or("-");
+            Some(format!(
+                "{:<6} {what:<14} {} in {}  {owner}",
+                h.id,
+                prop("symbol"),
+                prop("path")
+            ))
+        })
+        .collect()
 }
 
 // ── diff ──────────────────────────────────────────────────────────────────────

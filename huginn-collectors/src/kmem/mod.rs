@@ -23,6 +23,7 @@ pub mod notifiers;
 pub mod sockets;
 pub mod text_entry;
 pub mod tracepoints;
+pub mod uprobes;
 
 use std::collections::HashMap;
 use std::fs;

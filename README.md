@@ -121,8 +121,10 @@ host really is. See also `man ./dist/huginn.8`.
 | BPF programs and links pinned in a bpffs | `bpffs_pins` | `BPF_OBJ_GET` on every file of every mounted bpffs | C |
 | ftrace / fentry trampolines | `tracefs_enabled_functions` | tracefs `enabled_functions` | E |
 | kprobes, uprobes, fprobes | `tracefs_dynamic_events` | tracefs `dynamic_events` | – |
+| uprobes of BPF links | `bpf_link_idr` | `perf_event` (6.6+) and `uprobe_multi` (6.8+) link info | A |
 | kprobes (incl. BPF perf kprobes) | `tracefs_kprobes_list` | `/sys/kernel/debug/kprobes/list` | – |
 | kprobes and their handlers | `kmem_kprobes` | `kprobe_table`, read from kernel memory | – |
+| uprobes, their handlers and the functions they're on | `kmem_uprobes` | `uprobes_tree`, read from kernel memory; each file's symbols | – |
 | kernel modules | `proc_modules` | `/proc/modules` (taint letters) | – |
 | kernel modules | `sys_module` | `/sys/module/*/initstate` (module kobjects) | – |
 | kernel modules | `kmem_module_list` | `modules` list, read from kernel memory | – |
@@ -215,6 +217,37 @@ entry for the program's hook in the kernel's LSM hook tables, or finds that
 entry's static key off. The two views of whether the BPF LSM registered are
 also compared: `lsm:bpf` slots in kernel memory while
 `/sys/kernel/security/lsm` doesn't list `bpf` make `lsm:bpf` `Inconsistent`.
+
+**Uprobes.** `kmem_uprobes` walks the kernel's own table of uprobes
+(`uprobes_tree`), which no user-space interface lists whole: tracefs shows
+the ones it made, a perf event or BPF link the ones it attaches to, and one
+a module registers with `uprobe_register()` shows nowhere else. Every view
+keys a uprobe by the probed file's inode and the offset in it
+(`uprobe:inode 1234+0x3e2a0`), stat-ing the path it reports; a perf event's
+path is looked up under its holder's `/proc/<pid>/root`, so container paths
+resolve. Each consumer's handler names who placed the probe
+(`uprobe_dispatcher`: tracefs or a perf event; `uprobe_multi_link_handler`:
+a BPF `uprobe_multi` link; a module's function: that module, which owns the
+hook). A handler in no module and with no symbol is `UnbackedCode`. A
+`uprobe_multi` handler on a uprobe while the link IDR has no `uprobe_multi`
+link is `Inconsistent`.
+
+The function a uprobe is on is read from the file's `.symtab` or `.dynsym`
+(`symbol`), with what a probe there sees (`capability`): `tls_plaintext`
+(`SSL_write`, `SSL_read`, GnuTLS, NSS, Go's `crypto/tls`, rustls),
+`authentication` (`pam_*`) or `shell_input` (`readline`). The summary
+lists those uprobes after the hooks, except `Unreachable` ones:
+
+```
+uprobes on functions that see secrets:
+  h46    tls_plaintext  SSL_write in /lib64/libssl.so.3  bpftrace
+```
+
+A uprobe on a file that was deleted or renamed over (a package upgrade
+replaces libraries this way), which no process still maps, is
+`Unreachable`: no process can map that file again. So is a uprobe a perf
+event or BPF link names by a path the kernel's table has no uprobe on: the
+file there was replaced after the probe was made.
 
 With `ftrace_enabled=0` every such link and kprobe is `Unpatched`, and an
 enabled `ftrace_ops` that `enabled_functions` doesn't list is `Unpatched`
@@ -347,7 +380,8 @@ Flags add detail:
   doesn't list.
 - `Unreachable`: the hook is registered and patched in, but the kernel never
   calls it: a BPF LSM program while the BPF LSM isn't active, or while the
-  LSM hook tables hold no callable bpf entry for its hook.
+  LSM hook tables hold no callable bpf entry for its hook; a uprobe on a file
+  that was deleted or replaced, which no process still maps.
 
 ## Building
 
