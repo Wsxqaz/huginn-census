@@ -509,4 +509,4 @@ The test fixtures under `tests/vm/fixtures/bpf/` and `tests/vm/fixtures/kmod/`
 are loaded into the kernel only by the test suite and are GPL-2.0-only, as the
 kernel requires. They are not part of the `huginn` binary.
 
-Built by [ERH Labs](https://erhlabs.com).
+Built by [ERH Labs](https://erhlabs.com), makers of ERH Agent Monitor.
