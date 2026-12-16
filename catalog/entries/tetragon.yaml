@@ -1,10 +1,11 @@
 name: "Tetragon"
 vendor: "Cilium/CNCF"
-prog_name_pats:
+prog_name_prefixes:
   - "tetragon"
   - "tgtp_"
   - "tgls_"
-exe_substrings:
-  - "/tetragon"
-pkg_prefixes:
+exe_paths:
+  - "/usr/bin/tetragon"
+  - "/usr/local/bin/tetragon"
+packages:
   - "tetragon"

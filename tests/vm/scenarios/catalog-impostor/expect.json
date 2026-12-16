@@ -1,0 +1,23 @@
+{
+  "hooks": [
+    {
+      "desc": "a program named like systemd's, held by /tmp/tc, is not Known",
+      "match": {"class": "bpf_prog", "raw": {"name": "systemd_fake"}},
+      "expect": {
+        "groups_include": ["A", "C"],
+        "owner_exe_contains": "/tmp/tc",
+        "verdict_in": ["unexplained"]
+      }
+    },
+    {
+      "desc": "an out-of-tree module named after the packaged dummy driver is not Explained",
+      "match": {"class": "kernel_module", "ref_kind": "module", "ref_value": "dummy"},
+      "expect": {"flags_include": ["out_of_tree"], "verdict_in": ["unexplained"]}
+    },
+    {
+      "desc": "bpftrace's kprobe program, held by the packaged bpftrace, stays Known",
+      "match": {"class": "bpf_prog", "owner_exe_contains": "bpftrace"},
+      "expect": {"verdict_in": ["known"]}
+    }
+  ]
+}

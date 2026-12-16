@@ -1,8 +1,11 @@
 name: "huginn"
 vendor: "huginn"
-prog_name_pats:
+prog_name_prefixes:
   - "huginn"
-exe_substrings:
-  - "/huginn"
-pkg_prefixes:
+exe_paths:
+  - "/usr/sbin/huginn"
+  - "/usr/bin/huginn"
+  - "/usr/local/sbin/huginn"
+  - "/usr/local/bin/huginn"
+packages:
   - "huginn"

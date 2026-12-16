@@ -1,9 +1,9 @@
 name: "Falco"
 vendor: "Falco/CNCF"
-prog_name_pats:
+prog_name_prefixes:
   - "falco"
-exe_substrings:
-  - "/falco"
+exe_paths:
   - "/usr/bin/falco"
-pkg_prefixes:
+  - "/usr/local/bin/falco"
+packages:
   - "falco"

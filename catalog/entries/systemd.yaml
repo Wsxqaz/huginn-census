@@ -1,9 +1,22 @@
 name: "systemd"
 vendor: "systemd"
-prog_name_pats:
+prog_name_prefixes:
   - "systemd"
-exe_substrings:
-  - "/systemd"
-  - "/lib/systemd"
-pkg_prefixes:
+exe_paths:
+  - "/usr/lib/systemd/systemd"
+  - "/lib/systemd/systemd"
+  - "/usr/lib/systemd/systemd-udevd"
+  - "/lib/systemd/systemd-udevd"
+  - "/usr/lib/systemd/systemd-networkd"
+  - "/lib/systemd/systemd-networkd"
+  - "/usr/lib/systemd/systemd-resolved"
+  - "/lib/systemd/systemd-resolved"
+  - "/usr/lib/systemd/systemd-oomd"
+  - "/lib/systemd/systemd-oomd"
+  - "/usr/lib/systemd/systemd-journald"
+  - "/lib/systemd/systemd-journald"
+  - "/usr/lib/systemd/systemd-logind"
+  - "/lib/systemd/systemd-logind"
+packages:
   - "systemd"
+  - "udev"

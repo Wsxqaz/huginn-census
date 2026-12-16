@@ -375,8 +375,8 @@ already loaded or built in. Otherwise it is reported as skipped. Run
 
 | Verdict | Meaning |
 |---|---|
-| `Known` | Matches a catalog entry (`catalog/entries/*.yaml`) by program name, executable, or package. |
-| `Explained` | Owned by an installed rpm/dpkg package, but not in the catalog. |
+| `Known` | Matches a catalog entry (`catalog/entries/*.yaml`). A held hook matches by its holder's exact executable path or package, and only if the holder runs in huginn's user namespace. A program no process holds can match by name prefix. A module matches only by package (see [catalog/README.md](catalog/README.md)). |
+| `Explained` | Owned by an installed rpm/dpkg package, but not in the catalog. A holder in another mount namespace gets no package, and neither does a module whose loaded build isn't the packaged file. |
 | `Unexplained` | No owner, or an owner that no package installed. |
 | `Inconsistent` | Seen by some independent views and hidden from others. Investigate first. |
 

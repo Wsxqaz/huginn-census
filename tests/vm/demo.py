@@ -179,6 +179,24 @@ DEMOS = {
         "flag": "Shadowed",
         "focus": "Shadowed",
     },
+    "catalog-impostor": {
+        "distro": "fedora44",
+        "caption": "Hooks dressed up as systemd's and as a packaged driver's",
+        "blind_caption": "what ties them to systemd and to a package: only names they chose",
+        "blind": [
+            ("a socket filter named like systemd's...", "bpftool prog show name systemd_fake | head -1"),
+            ("...held by a copy of python at /tmp/tc", "readlink /proc/$(cat /run/hgn_hold.pid)/exe"),
+            ("an out-of-tree module calls itself dummy...", "grep '^dummy ' /proc/modules"),
+            ("...so a lookup by name finds the packaged driver", "modinfo -F filename dummy"),
+        ],
+        "baseline_caption": "huginn before this change: Known as systemd's, Explained by the kernel package",
+        "baseline_show": ["691ef55febf78432", 'Module("dummy")'],
+        "baseline_explain": True,
+        "show": ["691ef55febf78432", 'Module("dummy")', "bpftrace"],
+        "now_caption": "huginn now: both Unexplained, while bpftrace, run from its package, stays Known",
+        "focus_name": "systemd_fake",
+        "focus": "BpfProg",
+    },
     "inline-hook": {
         "distro": "fedora44",
         "caption": "An inline jmp written directly into security_socket_connect — no hook API used",
@@ -395,7 +413,7 @@ def record(scenario: str, spec: dict, stage: Path) -> Path:
     cast.pause(0.6)
     cast.line()
 
-    cast.line(f"{DIM}# the usual tools don't see it{RESET}")
+    cast.line(f"{DIM}# {spec.get('blind_caption', "the usual tools don't see it")}{RESET}")
     for cap, cmd, out in blind:
         cast.prompt()
         cast.typed(f"sudo {cmd}")

@@ -8,9 +8,10 @@ use std::fmt::Write as _;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
-use std::process::Command;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -44,9 +45,12 @@ pub fn exe_for_pid(pid: u32) -> Option<ExeInfo> {
         raw.clone()
     };
 
-    // sha256 of the actual file; skip if deleted/memfd/unreadable.
+    // sha256 of the file the process runs, read through /proc/<pid>/exe:
+    // reopening `path` by name would read whatever is at that path now (a
+    // FIFO, /dev/zero, a host file a private mount namespace shadows), not
+    // what is running. Skipped if deleted or memfd, as before.
     let sha256 = if !deleted && !memfd {
-        sha256_file(&path)
+        sha256_file(&format!("/proc/{pid}/exe"))
     } else {
         None
     };
@@ -69,14 +73,30 @@ type FileKey = (u64, u64, u64, i64, i64, i64, i64);
 /// tens of MB, was read and hashed several times per program on every scan.
 const HASH_CACHE_MAX: usize = 4096;
 
+/// Files larger than this are not hashed. No real executable comes near it;
+/// a sparse or endless file would otherwise be read for as long as it lasts.
+const HASH_MAX_BYTES: u64 = 1 << 30;
+
+/// Open `path` for reading only if it is a regular file of at most
+/// [`HASH_MAX_BYTES`]. Opened non-blocking, so a FIFO or a device returns at
+/// once (and is then refused) instead of blocking the scan.
+fn open_regular(path: &str) -> Option<(fs::File, fs::Metadata)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .ok()?;
+    let m = file.metadata().ok()?;
+    (m.file_type().is_file() && m.len() <= HASH_MAX_BYTES).then_some((file, m))
+}
+
 fn hash_cache() -> &'static Mutex<HashMap<FileKey, String>> {
     static CACHE: OnceLock<Mutex<HashMap<FileKey, String>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
 fn sha256_file(path: &str) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let m = file.metadata().ok()?;
+    let (file, m) = open_regular(path)?;
     let key = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
     if let Some(hex) = hash_cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
         return Some(hex);
@@ -85,6 +105,9 @@ fn sha256_file(path: &str) -> Option<String> {
     // hashing itself (page faults zeroing the buffer)
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
+    // Never past the size fstat gave: a file that grows while it is read
+    // stops at that size
+    let mut file = file.take(m.len());
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
@@ -196,12 +219,68 @@ fn same_file(a: &str, b: &str) -> bool {
     }
 }
 
+/// How long one package-manager query may run before it is killed
+const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The first of `candidates` that exists: tools are run by absolute path,
+/// never looked up in `PATH`
+fn tool(candidates: &[&'static str]) -> Option<&'static str> {
+    candidates.iter().copied().find(|p| fs::metadata(p).is_ok_and(|m| m.is_file()))
+}
+
+/// Run `program` with `args`, its stdout captured and stdin and stderr
+/// closed, killing it if it runs longer than [`TOOL_TIMEOUT`]. None if it
+/// could not start or was killed.
+fn run_tool(program: &str, args: &[&str]) -> Option<Output> {
+    run_tool_for(program, args, TOOL_TIMEOUT)
+}
+
+fn run_tool_for(program: &str, args: &[&str], timeout: Duration) -> Option<Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Read stdout on a thread so a chatty child can't fill the pipe and
+    // stall while we wait for it to exit
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).ok();
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                child.kill().ok();
+                child.wait().ok();
+                return None;
+            }
+        }
+    };
+    let stdout = reader.join().ok()?;
+    Some(Output { status, stdout, stderr: Vec::new() })
+}
+
+/// A path the package managers can be asked about: absolute, and with no
+/// glob characters, which `dpkg-query -S` would expand
+fn queryable_path(path: &str) -> bool {
+    path.starts_with('/') && !path.contains(['*', '?', '[', '\\', '\n'])
+}
+
 /// The package the database records for exactly `path`
 fn pkg_for_path(path: &str) -> Option<String> {
+    if !queryable_path(path) {
+        return None;
+    }
     // A missing rpm binary must fall through to dpkg, not end the lookup.
-    if let Ok(out) = Command::new("rpm")
-        .args(["-qf", "--queryformat", "%{NAME}", path])
-        .output()
+    if let Some(rpm) = tool(&["/usr/bin/rpm", "/bin/rpm"])
+        && let Some(out) = run_tool(rpm, &["-qf", "--queryformat", "%{NAME}", "--", path])
         && out.status.success()
     {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -209,10 +288,8 @@ fn pkg_for_path(path: &str) -> Option<String> {
             return Some(s);
         }
     }
-    let out = Command::new("dpkg-query")
-        .args(["-S", path])
-        .output()
-        .ok()?;
+    let dpkg = tool(&["/usr/bin/dpkg-query", "/bin/dpkg-query"])?;
+    let out = run_tool(dpkg, &["-S", "--", path])?;
     if !out.status.success() {
         return None;
     }
@@ -233,10 +310,11 @@ fn parse_dpkg_search(out: &str) -> Option<String> {
 /// Return the package that owns a kernel module by name.
 /// Looks up the module's on-disk path with `modinfo` first.
 pub fn pkg_for_module(name: &str) -> Option<String> {
-    let out = Command::new("modinfo")
-        .args(["-F", "filename", name])
-        .output()
-        .ok()?;
+    if !module_name_ok(name) {
+        return None;
+    }
+    let modinfo = tool(&["/usr/sbin/modinfo", "/sbin/modinfo", "/usr/bin/modinfo", "/bin/modinfo"])?;
+    let out = run_tool(modinfo, &["-F", "filename", "--", name])?;
     if !out.status.success() {
         return None;
     }
@@ -247,11 +325,105 @@ pub fn pkg_for_module(name: &str) -> Option<String> {
     pkg_for_exe(&path)
 }
 
+/// Why the loaded module `name` is not the file `modinfo` finds for that
+/// name, if it isn't: loaded out of tree but the file is in-tree, loaded
+/// unsigned but the file is signed, or a different `srcversion`. None when
+/// nothing tells them apart, or there is nothing to compare.
+fn module_file_mismatch(name: &str, out_of_tree: bool, unsigned: bool) -> Option<&'static str> {
+    let loaded_src = fs::read_to_string(format!("/sys/module/{name}/srcversion"))
+        .ok()
+        .map(|s| s.trim().to_string());
+    if !out_of_tree && !unsigned && loaded_src.is_none() {
+        return None;
+    }
+    if !module_name_ok(name) {
+        return None;
+    }
+    let modinfo = tool(&["/usr/sbin/modinfo", "/sbin/modinfo", "/usr/bin/modinfo", "/bin/modinfo"])?;
+    let out = run_tool(modinfo, &["--", name])?;
+    if !out.status.success() {
+        return None;
+    }
+    let file = parse_modinfo(&String::from_utf8_lossy(&out.stdout));
+    file_mismatch(&file, out_of_tree, unsigned, loaded_src.as_deref())
+}
+
+/// The fields of `modinfo <name>` output that say which build a file is
+#[derive(Debug, Default, PartialEq)]
+struct ModFile {
+    intree: bool,
+    signed: bool,
+    srcversion: Option<String>,
+}
+
+fn parse_modinfo(out: &str) -> ModFile {
+    let mut f = ModFile::default();
+    for line in out.lines() {
+        let Some((key, val)) = line.split_once(':') else { continue };
+        let val = val.trim();
+        match key.trim() {
+            "intree" => f.intree = val == "Y",
+            "signer" | "sig_id" | "sig_key" => f.signed = true,
+            "srcversion" => f.srcversion = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    f
+}
+
+fn file_mismatch(file: &ModFile, out_of_tree: bool, unsigned: bool, loaded_src: Option<&str>) -> Option<&'static str> {
+    if out_of_tree && file.intree {
+        return Some("loaded out of tree, but the packaged file is in-tree");
+    }
+    if unsigned && file.signed {
+        return Some("loaded unsigned, but the packaged file is signed");
+    }
+    if let (Some(loaded), Some(on_disk)) = (loaded_src, file.srcversion.as_deref())
+        && loaded != on_disk
+    {
+        return Some("srcversion differs from the packaged file's");
+    }
+    None
+}
+
+/// A loaded module's name as the kernel allows it: no path separator, and
+/// nothing a tool would take for an option
+fn module_name_ok(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && !name.contains(['/', '\0'])
+}
+
 // ── owner assembly ────────────────────────────────────────────────────────
+
+/// Hook prop set when the owner's process runs in another mount namespace
+/// than huginn: its executable's path names a file in that namespace, so
+/// the package database huginn queries says nothing about it.
+pub const HOLDER_MOUNT_NS: &str = "holder_mount_ns";
+/// Hook prop set when the owner's process runs in another user namespace
+/// than huginn: it holds none of huginn's privileges, and its namespaces,
+/// paths and names are its own to choose.
+pub const HOLDER_USER_NS: &str = "holder_user_ns";
+
+/// Whether `pid` shares huginn's namespace of kind `ns` (`mnt`, `user`).
+/// Unreadable counts as not shared.
+fn shares_ns(pid: u32, ns: &str) -> bool {
+    let id = |p: &str| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    match (id(&format!("/proc/{pid}/ns/{ns}")), id(&format!("/proc/self/ns/{ns}"))) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
 
 /// Build an `Owner` from a deduplicated list of PIDs.
 /// Picks the first PID whose exe is readable as the canonical exe.
 pub fn build_owner(pids: &[u32]) -> Owner {
+    build_owner_ns(pids).0
+}
+
+/// [`build_owner`], and the namespace props for the canonical process
+/// ([`HOLDER_MOUNT_NS`], [`HOLDER_USER_NS`]): empty when it shares both
+/// of huginn's. The package is looked up only for an executable in
+/// huginn's mount namespace.
+fn build_owner_ns(pids: &[u32]) -> (Owner, Vec<(&'static str, &'static str)>) {
     let mut unique_pids = pids.to_vec();
     unique_pids.sort();
     unique_pids.dedup();
@@ -260,22 +432,37 @@ pub fn build_owner(pids: &[u32]) -> Owner {
     let mut exe_sha256: Option<String> = None;
     let mut package: Option<String> = None;
 
+    let mut ns = Vec::new();
     for &pid in &unique_pids {
         if let Some(info) = exe_for_pid(pid) {
             if exe.is_none() {
-                package = path_package(&info.path);
+                if !shares_ns(pid, "user") {
+                    ns.push((HOLDER_USER_NS, "other"));
+                }
+                if shares_ns(pid, "mnt") {
+                    package = path_package(&info.path);
+                } else {
+                    ns.push((HOLDER_MOUNT_NS, "other"));
+                }
                 exe_sha256 = info.sha256.clone();
                 exe = Some(info.path.clone());
             }
         }
     }
 
-    Owner {
+    let owner = Owner {
         pids: unique_pids,
         exe,
         exe_sha256,
         package,
         vendor: None,
+    };
+    (owner, ns)
+}
+
+fn set_ns_props(hook: &mut Hook, ns: Vec<(&'static str, &'static str)>) {
+    for (k, v) in ns {
+        hook.props.insert(k.into(), v.into());
     }
 }
 
@@ -296,7 +483,8 @@ pub fn attribute_hook(hook: &mut Hook) {
             // If none, leave Unexplained for M3.
             let pids = pids_from_group_c(hook);
             if !pids.is_empty() {
-                let owner = build_owner(&pids);
+                let (owner, ns) = build_owner_ns(&pids);
+                set_ns_props(hook, ns);
                 hook.verdict = pkg_verdict(&owner);
                 hook.owner = Some(owner);
             }
@@ -321,7 +509,8 @@ fn attribute_bpf(hook: &mut Hook) {
         return;
     }
 
-    let owner = build_owner(&pids);
+    let (owner, ns) = build_owner_ns(&pids);
+    set_ns_props(hook, ns);
 
     // Flags from exe provenance.
     for &pid in &owner.pids {
@@ -396,7 +585,16 @@ fn attribute_module(hook: &mut Hook) {
         hook.flags.push(Flag::UnsignedModule);
     }
 
-    let package = module_package(&mod_name);
+    // A package's module is only this module if the loaded one is the file
+    // the package installed: the kernel names a module after itself, so an
+    // out-of-tree build can take the name of any packaged module
+    let mut package = module_package(&mod_name);
+    if package.is_some()
+        && let Some(why) = module_file_mismatch(&mod_name, out_of_tree, unsigned)
+    {
+        hook.props.insert("module_file_mismatch".into(), why.into());
+        package = None;
+    }
     let owner = Owner {
         pids: Vec::new(),
         exe: None,
@@ -696,6 +894,89 @@ mod tests {
         let want: String = Sha256::digest(&big).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(sha256_file(p).unwrap(), want);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hashing_refuses_what_is_not_a_regular_file() {
+        let dir = std::env::temp_dir().join(format!("huginn_fifo_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // A FIFO with no writer: a blocking open would hang here forever
+        let t = Instant::now();
+        assert_eq!(sha256_file(fifo.to_str().unwrap()), None);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // A character device that never ends
+        assert_eq!(sha256_file("/dev/zero"), None);
+        // A directory
+        assert_eq!(sha256_file(dir.to_str().unwrap()), None);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hashing_refuses_files_over_the_cap() {
+        let dir = std::env::temp_dir().join(format!("huginn_cap_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sparse");
+        // Sparse: no disk is used, but a reader would get 1 GiB of zeros
+        fs::File::create(&path).unwrap().set_len(HASH_MAX_BYTES + 1).unwrap();
+        let t = Instant::now();
+        assert_eq!(sha256_file(path.to_str().unwrap()), None);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tool_that_hangs_is_killed() {
+        let sleep = tool(&["/usr/bin/sleep", "/bin/sleep"]).unwrap();
+        let t = Instant::now();
+        assert!(run_tool_for(sleep, &["30"], Duration::from_millis(200)).is_none());
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let echo = tool(&["/usr/bin/echo", "/bin/echo"]).unwrap();
+        let out = run_tool_for(echo, &["hi"], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.stdout, b"hi\n");
+    }
+
+    #[test]
+    fn package_managers_are_asked_only_about_plain_paths() {
+        assert!(queryable_path("/usr/bin/falco"));
+        assert!(!queryable_path("usr/bin/falco"));
+        assert!(!queryable_path("-/x"));
+        assert!(!queryable_path("/usr/bin/*"));
+        assert!(!queryable_path("/tmp/[a]"));
+        assert!(module_name_ok("nf_tables"));
+        assert!(!module_name_ok("--help"));
+        assert!(!module_name_ok("../x"));
+        assert!(!module_name_ok(""));
+    }
+
+    #[test]
+    fn a_module_impersonating_a_packaged_one_is_told_apart() {
+        let intree = parse_modinfo("filename:       /lib/modules/6.1/kernel/drivers/net/dummy.ko\nintree:         Y\nsrcversion:     ABC123\nsig_id:         PKCS#7\nsigner:         Debian Secure Boot CA\n");
+        assert_eq!(intree, ModFile { intree: true, signed: true, srcversion: Some("ABC123".into()) });
+        // An out-of-tree build named dummy
+        assert!(file_mismatch(&intree, true, false, None).is_some());
+        // An unsigned build of an in-tree module, on a kernel that signs them
+        assert!(file_mismatch(&intree, false, true, None).is_some());
+        assert!(file_mismatch(&intree, false, false, Some("DEF456")).is_some());
+        // The packaged module itself
+        assert_eq!(file_mismatch(&intree, false, false, Some("ABC123")), None);
+        assert_eq!(file_mismatch(&intree, false, false, None), None);
+        // A packaged out-of-tree module (akmod, DKMS from a package) stays
+        // its package's
+        let oot = parse_modinfo("filename: /lib/modules/6.1/extra/nvidia.ko\nsrcversion: X1\n");
+        assert_eq!(file_mismatch(&oot, true, true, Some("X1")), None);
+    }
+
+    #[test]
+    fn our_own_process_shares_our_namespaces() {
+        assert!(shares_ns(std::process::id(), "mnt"));
+        assert!(shares_ns(std::process::id(), "user"));
+        assert!(!shares_ns(0, "mnt"));
+        let (owner, ns) = build_owner_ns(&[std::process::id()]);
+        assert!(ns.is_empty());
+        assert!(owner.exe.is_some());
     }
 
     #[test]
