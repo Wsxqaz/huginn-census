@@ -40,7 +40,7 @@ pub fn report_to_sarif(report: &Report) -> Value {
                 "driver": {
                     "name": "huginn",
                     "version": report.huginn_version,
-                    "informationUri": "https://github.com/wsxqaz/huginn",
+                    "informationUri": "https://github.com/Wsxqaz/huginn-census",
                     "rules": []
                 }
             },
