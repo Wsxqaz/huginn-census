@@ -466,7 +466,7 @@ huginn-cli/         the `huginn` binary
 catalog/            known products (YAML mirror of the built-in catalog)
 dist/               man page, RPM spec, build notes
 tests/vm/           VM end-to-end suite
-PLAN.md             design notes and milestones
+tools/              code generators (BPF enum names from the kernel's uapi headers)
 ```
 
 ## Known gaps
@@ -497,7 +497,16 @@ PLAN.md             design notes and milestones
 - **Catalog is small.** It covers Falco, Tetragon, Tracee, bpftrace, systemd,
   Cilium, Katran, iproute2, and huginn itself.
 
+## Reporting security problems
+
+Please don't open a public issue. See [SECURITY.md](SECURITY.md).
+
 ## License
 
-Proprietary; all rights reserved. See `LICENSE`. The eBPF test programs
-under `tests/vm/fixtures/bpf/` are GPL-2.0-only.
+Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+The test fixtures under `tests/vm/fixtures/bpf/` and `tests/vm/fixtures/kmod/`
+are loaded into the kernel only by the test suite and are GPL-2.0-only, as the
+kernel requires. They are not part of the `huginn` binary.
+
+Built by [ERH Labs](https://erhlabs.com).

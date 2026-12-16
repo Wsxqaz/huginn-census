@@ -2,7 +2,7 @@ Name:           huginn
 Version:        0.0.1
 Release:        1%{?dist}
 Summary:        Kernel hook census for Linux
-License:        LicenseRef-Proprietary
+License:        Apache-2.0
 URL:            https://github.com/wsxqaz/huginn
 
 # Source tarball produced by: git archive --prefix=huginn-%%{version}/ HEAD | gzip > huginn-%%{version}.tar.gz

@@ -27,7 +27,7 @@ pub enum HookClass {
 
 /// The kernel structure a source reads. Sources in the same group share one point of
 /// failure, so they count as one source when deciding whether views agree.
-/// See PLAN.md, "Source independence".
+/// The variants below say which structure each group reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SourceGroup {
     /// `prog_idr` / `link_idr`: GET_NEXT_ID, iter/bpf_prog, bpftool.

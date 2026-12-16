@@ -1,0 +1,9 @@
+huginn
+Copyright 2026 Ryan Hasmatali, operating as ERH Labs
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The test fixtures under tests/vm/fixtures/bpf/ (eBPF programs) and
+tests/vm/fixtures/kmod/ (kernel modules) are loaded into the Linux kernel only
+by the test suite, and are licensed under the GNU General Public License,
+version 2 only (GPL-2.0-only). They are not part of the huginn binary.

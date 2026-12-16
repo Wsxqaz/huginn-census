@@ -9,8 +9,7 @@ members = [
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-# Proprietary: see LICENSE.
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 publish = false
 rust-version = "1.85"
 
