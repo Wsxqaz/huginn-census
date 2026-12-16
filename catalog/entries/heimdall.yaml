@@ -1,9 +1,11 @@
-name: "heimdall"
-vendor: "erhlabs"
 # heimdall-agent's program names are generic (bprm_check_security,
 # socket_connect, tamper_*), so it is matched by the process that holds them
-prog_name_pats: []
-exe_substrings:
-  - "/heimdall-agent"
-pkg_prefixes:
+name: "heimdall"
+vendor: "erhlabs"
+prog_name_prefixes: []
+exe_paths:
+  - "/usr/local/bin/heimdall-agent"
+  - "/usr/bin/heimdall-agent"
+  - "/opt/heimdall/heimdall-agent"
+packages:
   - "heimdall"

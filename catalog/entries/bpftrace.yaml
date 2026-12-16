@@ -1,8 +1,10 @@
 name: "bpftrace"
 vendor: "bpftrace"
-prog_name_pats:
+prog_name_prefixes:
   - "bpftrace"
-exe_substrings:
-  - "/bpftrace"
-pkg_prefixes:
+exe_paths:
+  - "/usr/bin/bpftrace"
+  - "/usr/sbin/bpftrace"
+  - "/usr/local/bin/bpftrace"
+packages:
   - "bpftrace"

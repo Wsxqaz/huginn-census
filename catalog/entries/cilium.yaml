@@ -1,9 +1,11 @@
 name: "cilium"
 vendor: "Cilium"
-prog_name_pats:
+prog_name_prefixes:
   - "cilium"
   - "cil_"
-exe_substrings:
-  - "/cilium"
-pkg_prefixes:
+exe_paths:
+  - "/usr/bin/cilium-agent"
+  - "/usr/bin/cilium"
+  - "/usr/local/bin/cilium-agent"
+packages:
   - "cilium"

@@ -325,6 +325,67 @@ pub fn pkg_for_module(name: &str) -> Option<String> {
     pkg_for_exe(&path)
 }
 
+/// Why the loaded module `name` is not the file `modinfo` finds for that
+/// name, if it isn't: loaded out of tree but the file is in-tree, loaded
+/// unsigned but the file is signed, or a different `srcversion`. None when
+/// nothing tells them apart, or there is nothing to compare.
+fn module_file_mismatch(name: &str, out_of_tree: bool, unsigned: bool) -> Option<&'static str> {
+    let loaded_src = fs::read_to_string(format!("/sys/module/{name}/srcversion"))
+        .ok()
+        .map(|s| s.trim().to_string());
+    if !out_of_tree && !unsigned && loaded_src.is_none() {
+        return None;
+    }
+    if !module_name_ok(name) {
+        return None;
+    }
+    let modinfo = tool(&["/usr/sbin/modinfo", "/sbin/modinfo", "/usr/bin/modinfo", "/bin/modinfo"])?;
+    let out = run_tool(modinfo, &["--", name])?;
+    if !out.status.success() {
+        return None;
+    }
+    let file = parse_modinfo(&String::from_utf8_lossy(&out.stdout));
+    file_mismatch(&file, out_of_tree, unsigned, loaded_src.as_deref())
+}
+
+/// The fields of `modinfo <name>` output that say which build a file is
+#[derive(Debug, Default, PartialEq)]
+struct ModFile {
+    intree: bool,
+    signed: bool,
+    srcversion: Option<String>,
+}
+
+fn parse_modinfo(out: &str) -> ModFile {
+    let mut f = ModFile::default();
+    for line in out.lines() {
+        let Some((key, val)) = line.split_once(':') else { continue };
+        let val = val.trim();
+        match key.trim() {
+            "intree" => f.intree = val == "Y",
+            "signer" | "sig_id" | "sig_key" => f.signed = true,
+            "srcversion" => f.srcversion = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    f
+}
+
+fn file_mismatch(file: &ModFile, out_of_tree: bool, unsigned: bool, loaded_src: Option<&str>) -> Option<&'static str> {
+    if out_of_tree && file.intree {
+        return Some("loaded out of tree, but the packaged file is in-tree");
+    }
+    if unsigned && file.signed {
+        return Some("loaded unsigned, but the packaged file is signed");
+    }
+    if let (Some(loaded), Some(on_disk)) = (loaded_src, file.srcversion.as_deref())
+        && loaded != on_disk
+    {
+        return Some("srcversion differs from the packaged file's");
+    }
+    None
+}
+
 /// A loaded module's name as the kernel allows it: no path separator, and
 /// nothing a tool would take for an option
 fn module_name_ok(name: &str) -> bool {
@@ -333,9 +394,36 @@ fn module_name_ok(name: &str) -> bool {
 
 // ── owner assembly ────────────────────────────────────────────────────────
 
+/// Hook prop set when the owner's process runs in another mount namespace
+/// than huginn: its executable's path names a file in that namespace, so
+/// the package database huginn queries says nothing about it.
+pub const HOLDER_MOUNT_NS: &str = "holder_mount_ns";
+/// Hook prop set when the owner's process runs in another user namespace
+/// than huginn: it holds none of huginn's privileges, and its namespaces,
+/// paths and names are its own to choose.
+pub const HOLDER_USER_NS: &str = "holder_user_ns";
+
+/// Whether `pid` shares huginn's namespace of kind `ns` (`mnt`, `user`).
+/// Unreadable counts as not shared.
+fn shares_ns(pid: u32, ns: &str) -> bool {
+    let id = |p: &str| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    match (id(&format!("/proc/{pid}/ns/{ns}")), id(&format!("/proc/self/ns/{ns}"))) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Build an `Owner` from a deduplicated list of PIDs.
 /// Picks the first PID whose exe is readable as the canonical exe.
 pub fn build_owner(pids: &[u32]) -> Owner {
+    build_owner_ns(pids).0
+}
+
+/// [`build_owner`], and the namespace props for the canonical process
+/// ([`HOLDER_MOUNT_NS`], [`HOLDER_USER_NS`]): empty when it shares both
+/// of huginn's. The package is looked up only for an executable in
+/// huginn's mount namespace.
+fn build_owner_ns(pids: &[u32]) -> (Owner, Vec<(&'static str, &'static str)>) {
     let mut unique_pids = pids.to_vec();
     unique_pids.sort();
     unique_pids.dedup();
@@ -344,22 +432,37 @@ pub fn build_owner(pids: &[u32]) -> Owner {
     let mut exe_sha256: Option<String> = None;
     let mut package: Option<String> = None;
 
+    let mut ns = Vec::new();
     for &pid in &unique_pids {
         if let Some(info) = exe_for_pid(pid) {
             if exe.is_none() {
-                package = path_package(&info.path);
+                if !shares_ns(pid, "user") {
+                    ns.push((HOLDER_USER_NS, "other"));
+                }
+                if shares_ns(pid, "mnt") {
+                    package = path_package(&info.path);
+                } else {
+                    ns.push((HOLDER_MOUNT_NS, "other"));
+                }
                 exe_sha256 = info.sha256.clone();
                 exe = Some(info.path.clone());
             }
         }
     }
 
-    Owner {
+    let owner = Owner {
         pids: unique_pids,
         exe,
         exe_sha256,
         package,
         vendor: None,
+    };
+    (owner, ns)
+}
+
+fn set_ns_props(hook: &mut Hook, ns: Vec<(&'static str, &'static str)>) {
+    for (k, v) in ns {
+        hook.props.insert(k.into(), v.into());
     }
 }
 
@@ -380,7 +483,8 @@ pub fn attribute_hook(hook: &mut Hook) {
             // If none, leave Unexplained for M3.
             let pids = pids_from_group_c(hook);
             if !pids.is_empty() {
-                let owner = build_owner(&pids);
+                let (owner, ns) = build_owner_ns(&pids);
+                set_ns_props(hook, ns);
                 hook.verdict = pkg_verdict(&owner);
                 hook.owner = Some(owner);
             }
@@ -405,7 +509,8 @@ fn attribute_bpf(hook: &mut Hook) {
         return;
     }
 
-    let owner = build_owner(&pids);
+    let (owner, ns) = build_owner_ns(&pids);
+    set_ns_props(hook, ns);
 
     // Flags from exe provenance.
     for &pid in &owner.pids {
@@ -480,7 +585,16 @@ fn attribute_module(hook: &mut Hook) {
         hook.flags.push(Flag::UnsignedModule);
     }
 
-    let package = module_package(&mod_name);
+    // A package's module is only this module if the loaded one is the file
+    // the package installed: the kernel names a module after itself, so an
+    // out-of-tree build can take the name of any packaged module
+    let mut package = module_package(&mod_name);
+    if package.is_some()
+        && let Some(why) = module_file_mismatch(&mod_name, out_of_tree, unsigned)
+    {
+        hook.props.insert("module_file_mismatch".into(), why.into());
+        package = None;
+    }
     let owner = Owner {
         pids: Vec::new(),
         exe: None,
@@ -835,6 +949,34 @@ mod tests {
         assert!(!module_name_ok("--help"));
         assert!(!module_name_ok("../x"));
         assert!(!module_name_ok(""));
+    }
+
+    #[test]
+    fn a_module_impersonating_a_packaged_one_is_told_apart() {
+        let intree = parse_modinfo("filename:       /lib/modules/6.1/kernel/drivers/net/dummy.ko\nintree:         Y\nsrcversion:     ABC123\nsig_id:         PKCS#7\nsigner:         Debian Secure Boot CA\n");
+        assert_eq!(intree, ModFile { intree: true, signed: true, srcversion: Some("ABC123".into()) });
+        // An out-of-tree build named dummy
+        assert!(file_mismatch(&intree, true, false, None).is_some());
+        // An unsigned build of an in-tree module, on a kernel that signs them
+        assert!(file_mismatch(&intree, false, true, None).is_some());
+        assert!(file_mismatch(&intree, false, false, Some("DEF456")).is_some());
+        // The packaged module itself
+        assert_eq!(file_mismatch(&intree, false, false, Some("ABC123")), None);
+        assert_eq!(file_mismatch(&intree, false, false, None), None);
+        // A packaged out-of-tree module (akmod, DKMS from a package) stays
+        // its package's
+        let oot = parse_modinfo("filename: /lib/modules/6.1/extra/nvidia.ko\nsrcversion: X1\n");
+        assert_eq!(file_mismatch(&oot, true, true, Some("X1")), None);
+    }
+
+    #[test]
+    fn our_own_process_shares_our_namespaces() {
+        assert!(shares_ns(std::process::id(), "mnt"));
+        assert!(shares_ns(std::process::id(), "user"));
+        assert!(!shares_ns(0, "mnt"));
+        let (owner, ns) = build_owner_ns(&[std::process::id()]);
+        assert!(ns.is_empty());
+        assert!(owner.exe.is_some());
     }
 
     #[test]

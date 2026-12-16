@@ -1,8 +1,7 @@
 name: "katran"
 vendor: "Meta"
-prog_name_pats:
+prog_name_prefixes:
   - "katran"
-exe_substrings:
-  - "/katran"
-pkg_prefixes:
+exe_paths: []
+packages:
   - "katran"
